@@ -90,6 +90,7 @@ nav:
       - Workspaces: docs/workspaces.md
   - Shipping:
       - Deployment: docs/deployment.md
+      - Publishing gallery apps: docs/publishing-gallery-apps.md
       - Connecting to tenants: docs/connecting-to-tenants.md
       - Security checklist: docs/security-checklist.md
       - Troubleshooting: docs/troubleshooting.md

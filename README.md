@@ -27,6 +27,8 @@ New to Cirro? Read [Cirro in five minutes](docs/concepts.md), then follow [getti
 | [`docs/`](docs) | The developer guide |
 | [`templates/app`](templates/app) | Buildable starter app: sign-in, projects, datasets |
 | [`tools/scan.py`](tools/scan.py) | Pre-deploy scanner for common security and configuration mistakes |
+| [`tools/publish_release.mjs`](tools/publish_release.mjs) | Publishes a gallery app's build as a release on GitHub Pages, for the Cirro App Gallery |
+| [`templates/gallery-publish`](templates/gallery-publish) | GitHub Action that builds, scans and publishes a gallery app on each release |
 | [`tools/api_surface.py`](tools/api_surface.py) | Regenerates the API reference for any installed version of the packages |
 | [`reference/`](reference) | Generated API method list and common response models |
 | [`skills/`](skills) | Optional Claude skills that use these docs; see [Using with Claude](#using-with-claude) |
@@ -47,6 +49,7 @@ New to Cirro? Read [Cirro in five minutes](docs/concepts.md), then follow [getti
 - [Working with files](docs/files.md): file credentials, signed URLs, uploads
 - [Workspaces](docs/workspaces.md): interactive containers launched by the app; boot time, the per-user limit, handing off in a new tab, auto-stop
 - [Deployment](docs/deployment.md): build config, hosting, Content Security Policy
+- [Publishing gallery apps](docs/publishing-gallery-apps.md): releasing an app for the Cirro App Gallery from its GitHub repository, through GitHub Pages and a pointer dataset
 - [Security checklist](docs/security-checklist.md)
 - [Troubleshooting](docs/troubleshooting.md)
 <!-- /repo-only -->
