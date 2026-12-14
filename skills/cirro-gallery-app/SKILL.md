@@ -61,6 +61,8 @@ A new build loads by itself once `npm run dev` has rewritten `dist/`. The usual 
 - **The gallery's prompts.** No command answers them. When `status` or `log` says WAITING for the person, tell them what the app asked and why.
 - **Saving to Cirro.** There is no command for it. Tell the person when the app is ready; they save it from the builder with "Save to Cirro…".
 
+For an app kept in its own GitHub repository and used in more than one project, publishing each release to GitHub Pages and listing it through a pointer dataset can replace saving builds: see `${CLAUDE_PLUGIN_ROOT}/docs/publishing-gallery-apps.md`.
+
 ## 5. Troubleshooting
 
 The reference's section 14 has the full table. The ones the loop runs into most:
