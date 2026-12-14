@@ -18,7 +18,7 @@ A gallery app never signs in and never holds a token: it asks the gallery, which
 
 ## 1. Start
 
-- Node 20.19+ or 22.12+ (Vite 8). On an older Node, the build fails with "Cannot find native binding".
+- Node 20.19+ or 22.12+ (Vite 8). On an older Node, `npm install` stops with EBADENGINE and names the versions it needs.
 - Download the starter and install:
 
   ```sh
@@ -26,7 +26,7 @@ A gallery app never signs in and never holds a token: it asks the gallery, which
   cd cirro-gallery-app && npm install
   ```
 
-  If `npm install` answers 404 for `@cirrobio/gallery-client`, the starter predates the one that carries the client inside it. Tell the person; don't point the dependency somewhere else.
+  The starter carries the client library in `vendor/`; it is not on npm. An app that doesn't start from the starter installs it from the gallery, with the version the reference's section 3 names: `npm install https://gallery.apps.cirro.bio/docs/client/<version>/cirrobio-gallery-client-<version>.tgz`.
 - Run `npm run dev` in the background and keep it running. It rebuilds `dist/` on every change, serves it at `http://127.0.0.1:4321/`, and prints the builder's link, `https://gallery.apps.cirro.bio/#/build?source=http://127.0.0.1:4321/&agent=<key>`. It writes its key to `.gallery/`, which stays out of git.
 - Give the person that link. They open it and sign in; the tab then says a coding agent is linked, and has "Unlink".
 - Ask which project to run the app in.
