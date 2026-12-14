@@ -72,7 +72,8 @@ Then describe what you want to build ("start a Cirro dashboard that lists my dat
 
 | Skill | Use it to |
 | --- | --- |
-| `cirro-app-scaffold` | Start a new app |
+| `cirro-app-scaffold` | Start a new standalone app, with its own sign-in |
+| `cirro-gallery-app` | Build an app that runs in the Cirro App Gallery, and drive the gallery's builder tab while building it |
 | `cirro-auth-wiring` | Add or debug Cirro sign-in |
 | `cirro-data-access` | Call the API and read or upload files |
 | `cirro-permissions` | Write the permission manifest and handle 403s |
