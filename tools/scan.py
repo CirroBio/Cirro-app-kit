@@ -10,6 +10,7 @@ Claude to confirm, not verdicts; read the code around each one.
 import json, os, re, sys
 
 ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
+# Also skipped: any dist-* folder, a second build beside dist/ such as dist-gallery/.
 SKIP_DIRS = {"node_modules", "dist", "build", ".git", ".next", "coverage"}
 CODE_EXT = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".html")
 
@@ -39,7 +40,7 @@ RULES = [
 
 def walk(root):
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith("dist-")]
         for f in filenames:
             yield os.path.join(dirpath, f)
 

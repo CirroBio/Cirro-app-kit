@@ -31,6 +31,16 @@ jobs:
       - name: Scan template
         run: python3 ../../tools/scan.py .
 
+  tools:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test the publishing tool
+        run: node --test tools/publish_release.test.mjs
+
   docs:
     runs-on: ubuntu-latest
     steps:

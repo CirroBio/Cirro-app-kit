@@ -1,11 +1,13 @@
 ---
 name: cirro-app-scaffold
-description: Start a new browser app, portal or dashboard that runs on Cirro data, with sign-in, API access and deployment config set up correctly from the first commit. Use this whenever someone wants to create, bootstrap or set up a new Cirro frontend, React app, data portal, or external tool that signs users in with Cirro, or asks how to structure such a project, which Cirro packages to install, or what to register before building. Use it even for a quick prototype; the registration and config choices are hard to change later.
+description: Start a new browser app, portal or dashboard that runs on Cirro data, with sign-in, API access and deployment config set up correctly from the first commit. Use this whenever someone wants to create, bootstrap or set up a new Cirro frontend, React app, data portal, or external tool that signs users in with Cirro, or asks how to structure such a project, which Cirro packages to install, or what to register before building. Use it even for a quick prototype; the registration and config choices are hard to change later. Not for an app that runs in the Cirro App Gallery (an app "for the gallery", or for a Cirro project's gallery): that is cirro-gallery-app.
 ---
 
 # Scaffolding a Cirro app
 
 Facts live in the repo's docs; this skill is the order of work and the decisions. Read the docs named at each step rather than relying on memory.
+
+This skill builds a standalone app, with its own address and its own Cirro sign-in. If the app is to run in the Cirro App Gallery, stop and use cirro-gallery-app instead.
 
 ## 1. Settle four questions
 
