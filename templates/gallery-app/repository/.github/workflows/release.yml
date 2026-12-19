@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   release:
-    uses: CirroBio/Cirro-app-kit/.github/workflows/release-gallery-app.yml@918d7aec06b86866608a4cb43d1b01c91299432d
+    uses: CirroBio/Cirro-app-kit/.github/workflows/release-gallery-app.yml@8d5261fa720814f869eff28b306776655b34ae6f
     # The defaults are shown. An app whose own site is served from the same Pages sets
     # site-folder: gallery, the only other value it takes.
     with:

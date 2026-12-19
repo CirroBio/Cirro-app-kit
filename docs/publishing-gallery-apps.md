@@ -28,7 +28,7 @@ app repository ── tag v1.4.0 ──► App Kit release workflow: build, scan
 ## Setting up a repository
 
 1. **Start from the template.** Copy the contents of [`templates/gallery-app/repository/`](../templates/gallery-app/README.md) into the app's repository. It holds the release workflow's caller, a README in the sections the catalog expects, a `CLAUDE.md`, a `reviews/` folder, Dependabot settings and a Scorecard workflow. Keep the repository's own licence.
-2. **Build with relative paths.** The gallery serves the app from a folder of its own, so links between the build's files must be relative. In Vite, set `base: "./"`. The build goes to `dist/` unless `release.yml` says otherwise.
+2. **Build with relative paths.** The gallery serves the app from a folder of its own, so links between the build's files must be relative. In Vite, set `base: "./"`. The build goes to `dist/` unless `release.yml` says otherwise. It can't contain symbolic links, or any file or folder whose name starts with `.git` (such as `.gitignore` or `.github/`): git would act on those on the `gh-pages` branch, and Pages leaves `.git` and `.github` folders out.
 3. **Write `cirro-app.json`** in the build's root (in Vite, `public/cirro-app.json`). Besides what the gallery reads (`entry`, `protocol`, `network`, `cirroApi`), a release needs:
 
    | Key | Rule |
@@ -39,7 +39,7 @@ app repository ── tag v1.4.0 ──► App Kit release workflow: build, scan
    | `keywords` | Optional. At most 8, each lowercase and at most 30 characters |
    | `scope` | Optional. `"project"` (the default), or `"source"` for an app that works on a whole data source, so the gallery doesn't ask for a project |
 
-   The release workflow writes `files` and `release`; the app's own manifest never has them. To check a build before tagging: `node tools/check_gallery_app.mjs dist`, from a checkout of the App Kit.
+   `entry` and `icon` are plain relative paths, such as `index.html`, with no leading `/` or `./`. The release workflow writes `files` and `release`; the app's own manifest never has them. To check a build before tagging: `node tools/check_gallery_app.mjs dist`, from a checkout of the App Kit.
 4. **Turn on the settings** in the next section.
 
 The repository must be public. Signing and code scanning are free only for public repositories, and the gallery runs in the browser, with no way to hold a GitHub token.
@@ -75,7 +75,7 @@ git push origin v1.4.0
 The app's `release.yml` calls the App Kit's [`release-gallery-app.yml`](../.github/workflows/release-gallery-app.yml) at its pinned commit, which must be on the App Kit's `main` branch. The workflow runs three jobs:
 
 1. **Build**, with a read-only token: `npm ci` and the build command, then early runs of the checks below, so a failing release stops quickly. These early checks are advisory: the app's own code runs in this job and could change them.
-2. **Publish**, which runs only App Kit code. It refuses to sign from an App Kit commit that isn't on `main`. It then makes the checks that decide the release: [`tools/scan.py`](../tools/scan.py) on the repository (stops on any HIGH finding) and [`tools/check_gallery_app.mjs`](../tools/check_gallery_app.mjs) on the build (stops on a `cirro-app.json` the gallery would refuse or the catalog couldn't list). It adds the build to the `gh-pages` branch as `releases/<tag>/` with [`tools/publish_release.mjs`](../tools/publish_release.mjs), signs that release's `cirro-app.json` with [`actions/attest`](https://github.com/actions/attest) (SLSA build provenance, one subject), and pushes the branch. The release's fingerprint is in the run's summary.
+2. **Publish**, which runs only App Kit code. It refuses to sign from an App Kit commit that isn't on `main`. It then makes the checks that decide the release: [`tools/scan.py`](../tools/scan.py) on the repository and on the build (stops on any HIGH finding), and [`tools/check_gallery_app.mjs`](../tools/check_gallery_app.mjs) on the build (stops on a `cirro-app.json` the gallery would refuse or the catalog couldn't list). It adds the build to the `gh-pages` branch as `releases/<tag>/` with [`tools/publish_release.mjs`](../tools/publish_release.mjs) and commits it. It checks a fresh checkout of that commit against every release's file list, signs the release's `cirro-app.json` with [`actions/attest`](https://github.com/actions/attest) (SLSA build provenance, one subject), and pushes the branch. The repository's write token is used only to fetch and push `gh-pages`, never kept on disk. The release's fingerprint is in the run's summary.
 3. **Deploy**: checks the whole `gh-pages` site (below), then deploys it to GitHub Pages.
 
 A tag that is already published is refused, and the run fails. To change a release, push a new tag. A tag that isn't `v<semver>` is refused before anything is built.
@@ -88,9 +88,9 @@ A Pages deploy from GitHub Actions publishes exactly the files it is given, so e
 
 Because every deploy republishes every release, the deploy job checks the site again before deploying it, and stops on any problem. Within the releases' folder (the site's root, or `gallery/`), it checks that:
 
-- every listed release's files match its `cirro-app.json`;
+- every listed release's files match its `cirro-app.json`, and its entry in `versions.json` (`published`, `commit`, `repository`) matches that `cirro-app.json`'s `release`;
 - that `cirro-app.json` is signed by the release workflow for the release's tag, on a GitHub-hosted runner, at an App Kit commit on `main`;
-- the folder holds only `.nojekyll`, `versions.json` and the listed releases under `releases/`;
+- the folder holds only `.nojekyll`, `versions.json` and the listed releases under `releases/`, with no symbolic links and no names starting with `.git` (the checkout's own `.git` at the site's root aside);
 - `versions.json` still lists every release the live site lists, in the same order, with only newer releases before them.
 
 Anything outside `gallery/`, for an app with its own site, isn't checked.
