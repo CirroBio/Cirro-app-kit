@@ -43,6 +43,11 @@ on:
         type: string
         default: ""
 
+# Named, so every step runs with -o pipefail and a failure inside a pipe fails the step.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -101,7 +106,9 @@ jobs:
 
       # Early runs of the checks the publish job makes, so a failing release stops here.
       - name: Scan
-        run: python3 kit/tools/scan.py app
+        run: |
+          python3 kit/tools/scan.py app
+          python3 kit/tools/scan.py "app/$BUILD_FOLDER"
 
       - name: Check cirro-app.json
         run: node kit/tools/check_gallery_app.mjs "app/$BUILD_FOLDER"
@@ -131,6 +138,7 @@ jobs:
     env:
       TAG: ${{ github.ref_name }}
       SITE_DIR: site${{ inputs.site-folder && '/' || '' }}${{ inputs.site-folder }}
+      CHECKED_DIR: checked${{ inputs.site-folder && '/' || '' }}${{ inputs.site-folder }}
     steps:
       # Verifiers accept only releases signed at an App Kit commit on main.
       - name: Check this App Kit commit is on main
@@ -158,24 +166,33 @@ jobs:
           path: build
 
       # The app's repository: its files are scanned and its gh-pages branch is updated, but none of
-      # its code runs here.
+      # its code runs here. Its write credential isn't kept on disk; only the steps that fetch and
+      # push gh-pages get the token.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           path: repo
+          persist-credentials: false
 
       # The checks that decide the release, made here because the build job's could be changed by
-      # the code they check.
+      # the code they check: the source and the build, and the build's cirro-app.json.
       - name: Scan
-        run: python3 kit/tools/scan.py repo
+        run: |
+          python3 kit/tools/scan.py repo
+          python3 kit/tools/scan.py build
 
       - name: Check cirro-app.json
         run: node kit/tools/check_gallery_app.mjs build
 
       - name: Check out gh-pages
         working-directory: repo
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if git ls-remote --exit-code --heads origin gh-pages >/dev/null; then
-            git fetch --depth=1 origin gh-pages
+          basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$basic"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
+          if git ls-remote --exit-code origin refs/heads/gh-pages >/dev/null; then
+            git fetch --depth=1 origin refs/heads/gh-pages
             git worktree add ../site FETCH_HEAD
           else
             git worktree add --orphan -b gh-pages ../site
@@ -188,19 +205,32 @@ jobs:
             --commit "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY" | tee -a "$GITHUB_STEP_SUMMARY"
           node kit/tools/publish_release.mjs verify --site "$SITE_DIR"
 
+      # Checks the commit, not the working files: a fresh checkout of it, as the deploy job will see
+      # it, must match every release's file list before anything is signed or pushed.
+      - name: Commit, and check a fresh checkout of the commit
+        working-directory: site
+        run: |
+          git add -A --force
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -qm "Publish release $TAG"
+          git worktree add ../checked HEAD
+          node ../kit/tools/publish_release.mjs verify --site "../$CHECKED_DIR"
+
       # SLSA build provenance for one file, the release's cirro-app.json, which lists every other
       # file's sha256. Signed before it is pushed, so a published release always has its signature.
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: ${{ env.SITE_DIR }}/releases/${{ env.TAG }}/cirro-app.json
+          subject-path: ${{ env.CHECKED_DIR }}/releases/${{ env.TAG }}/cirro-app.json
 
       - name: Push gh-pages
         working-directory: site
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git add -A
-          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            commit -qm "Publish release $TAG"
-          git push origin HEAD:gh-pages
+          basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$basic"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
+          git push origin HEAD:refs/heads/gh-pages
 
   deploy:
     needs: publish
@@ -232,7 +262,7 @@ jobs:
 
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          ref: gh-pages
+          ref: refs/heads/gh-pages
           path: site
           persist-credentials: false
 

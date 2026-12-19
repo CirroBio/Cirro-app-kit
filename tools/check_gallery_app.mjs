@@ -30,10 +30,12 @@ const SCOPES = ["project", "source"];
 // Markdown the card would show as raw characters: links, emphasis, code and headings.
 const MARKDOWN = /\]\(|\*\*|__|`|^\s*#/m;
 
-// A path inside the build, with "." and empty parts removed, or null if it climbs out.
+// The path itself if it is a plain relative path inside the build (no leading "/", no empty, "."
+// or ".." parts), else null. The release tools compare paths as written, so "./index.html" is
+// refused rather than tidied.
 function cleanPath(path) {
-  const parts = path.split("/").filter((p) => p && p !== ".");
-  return parts.length && !parts.includes("..") ? parts.join("/") : null;
+  const parts = path.split("/");
+  return parts.every((p) => p && p !== "." && p !== "..") ? path : null;
 }
 
 function fileSize(build, path) {
@@ -61,7 +63,7 @@ export function check(build) {
   }
 
   const entry = m.entry === undefined ? "index.html" : typeof m.entry === "string" ? cleanPath(m.entry) : null;
-  if (!entry) problems.push(`entry ${JSON.stringify(m.entry)} is not a path inside the build.`);
+  if (!entry) problems.push(`entry ${JSON.stringify(m.entry)} must be a plain relative path inside the build, such as "index.html".`);
   else if (fileSize(build, entry) === undefined) problems.push(`The build has no ${entry}, the page the gallery opens.`);
 
   if (m.protocol !== undefined) {
@@ -99,7 +101,7 @@ export function check(build) {
     const icon = cleanPath(m.icon);
     const extension = icon?.slice(icon.lastIndexOf(".") + 1).toLowerCase();
     const size = icon ? fileSize(build, icon) : undefined;
-    if (!icon || !ICON_EXTENSIONS.includes(extension)) problems.push(`icon ${JSON.stringify(m.icon)} must be an SVG, PNG or WebP file in the build.`);
+    if (!icon || !ICON_EXTENSIONS.includes(extension)) problems.push(`icon ${JSON.stringify(m.icon)} must be the plain relative path of an SVG, PNG or WebP file in the build, such as "icon.svg".`);
     else if (size === undefined) problems.push(`The icon ${icon} is not in the build.`);
     else if (size > MAX_ICON_BYTES) problems.push(`The icon ${icon} is ${Math.ceil(size / 1000)} kB; an icon may be at most ${MAX_ICON_BYTES / 1000} kB.`);
   }

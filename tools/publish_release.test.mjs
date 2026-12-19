@@ -1,7 +1,7 @@
 // Tests for publish_release.mjs. Run: node --test tools/
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, symlinkSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { publish, sha256, verify } from "./publish_release.mjs";
@@ -84,4 +84,48 @@ test("verify finds a list of releases rolled back from an earlier one", () => {
   const rolledBack = mkdtempSync(join(tmpdir(), "site-"));
   publish({ build: build({ "index.html": "a" }), site: rolledBack, tag: "v1" });
   assert.match(verify({ site: rolledBack, previous: earlier }).join(), /doesn't keep the earlier list/);
+});
+
+test("refuses names starting with .git anywhere in the build", () => {
+  const site = mkdtempSync(join(tmpdir(), "site-"));
+  for (const path of [".gitignore", ".gitattributes", ".github/workflows/x.yml", "assets/.git/config", "a/.gitmodules"]) {
+    assert.throws(() => publish({ build: build({ "index.html": "a", [path]: "x" }), site, tag: "v1" }), /starting with "\.git"/, path);
+  }
+});
+
+test("verify leaves a .git at the site's root alone, as the default site folder has", () => {
+  const site = mkdtempSync(join(tmpdir(), "site-"));
+  publish({ build: build({ "index.html": "a" }), site, tag: "v1.0.0" });
+  writeFileSync(join(site, ".git"), "gitdir: /elsewhere\n");
+  assert.deepEqual(verify({ site }), []);
+  mkdirSync(join(site, "releases/v1.0.0/.git"));
+  assert.throws(() => verify({ site }), /starting with "\.git"/);
+});
+
+test("verify refuses symbolic links in the layout", () => {
+  const linkedVersions = mkdtempSync(join(tmpdir(), "site-"));
+  publish({ build: build({ "index.html": "a" }), site: linkedVersions, tag: "v1" });
+  const real = join(mkdtempSync(join(tmpdir(), "elsewhere-")), "versions.json");
+  writeFileSync(real, readFileSync(join(linkedVersions, "versions.json")));
+  rmSync(join(linkedVersions, "versions.json"));
+  symlinkSync(real, join(linkedVersions, "versions.json"));
+  assert.match(verify({ site: linkedVersions }).join(), /versions.json is a symbolic link/);
+
+  const linkedRelease = mkdtempSync(join(tmpdir(), "site-"));
+  publish({ build: build({ "index.html": "a" }), site: linkedRelease, tag: "v1" });
+  renameSync(join(linkedRelease, "releases/v1"), join(linkedRelease, "v1-real"));
+  symlinkSync(join(linkedRelease, "v1-real"), join(linkedRelease, "releases/v1"));
+  assert.match(verify({ site: linkedRelease }).join(), /releases\/v1 is a symbolic link/);
+});
+
+test("verify finds versions.json disagreeing with a release's signed cirro-app.json", () => {
+  const site = mkdtempSync(join(tmpdir(), "site-"));
+  publish({ build: build({ "index.html": "a" }), site, tag: "v1", commit: "abc", repository: "o/r", published: "2026-01-01T00:00:00Z" });
+  const versions = JSON.parse(readFileSync(join(site, "versions.json"), "utf8"));
+  versions.releases[0].commit = "def";
+  versions.releases[0].published = "2027-01-01T00:00:00Z";
+  writeFileSync(join(site, "versions.json"), JSON.stringify(versions));
+  const problems = verify({ site }).join("\n");
+  assert.match(problems, /commit in versions.json doesn't match/);
+  assert.match(problems, /published in versions.json doesn't match/);
 });

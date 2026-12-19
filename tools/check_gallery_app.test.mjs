@@ -43,7 +43,10 @@ test("refuses what the gallery would ignore or refuse", () => {
   assert.match(check(build({ ...READY, icon: "icon.gif" }, { "index.html": "", "icon.gif": "" })).join(), /SVG, PNG or WebP/);
   assert.match(check(build({ ...READY, icon: "missing.svg" })).join(), /not in the build/);
   assert.match(check(build(READY, { "index.html": "", "icon.svg": "x".repeat(100_001) })).join(), /at most 100 kB/);
-  assert.match(check(build({ ...READY, entry: "../index.html" })).join(), /not a path inside the build/);
+  for (const entry of ["../index.html", "./index.html", "/index.html", "a//index.html"]) {
+    assert.match(check(build({ ...READY, entry })).join(), /plain relative path/, entry);
+  }
+  assert.match(check(build({ ...READY, icon: "/icon.svg" })).join(), /plain relative path/);
   assert.match(check(build({ ...READY, entry: "app.html" })).join(), /no app.html/);
   assert.match(check(build({ ...READY, protocol: [2] })).join(), /no version the gallery speaks/);
   assert.match(check(build({ ...READY, network: ["https://*.example.org", "http://a.example"] })).join("\n"), /\*\.example\.org[\s\S]*http:\/\/a\.example/);

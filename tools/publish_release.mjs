@@ -37,11 +37,16 @@ export const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex"
 class Refusal extends Error {}
 
 // Every file under a folder, as forward-slash paths relative to it, sorted.
+//
+// Refuses names starting with ".git" at any depth. On the gh-pages branch git would act on them
+// (a .gitignore drops files from the commit, a .gitattributes rewrites line endings), and GitHub
+// Pages' upload leaves out every .git and .github folder, so the site would not match the release.
 function filesUnder(root) {
   const found = [];
   const walk = (dir) => {
     for (const name of readdirSync(dir)) {
       const full = join(dir, name);
+      if (name.startsWith(".git")) throw new Refusal(`${relative(root, full)}: a name starting with ".git" can't be published.`);
       const stat = lstatSync(full);
       if (stat.isSymbolicLink()) throw new Refusal(`${relative(root, full)} is a symbolic link; publish the files themselves.`);
       if (stat.isDirectory()) walk(full);
@@ -106,23 +111,28 @@ export function publish({ build, site, tag, commit, repository, published = new 
   return { tag, fingerprint: sha256(manifest), files: Object.keys(listed).length };
 }
 
-// Checks every release on a site against its own list of files, and that the site holds nothing
-// but the layout above. With `previous`, the path of an earlier copy of versions.json, also checks
-// that every release it listed is still listed, in the same order, with only newer ones before it.
+// Checks every release on a site against its own list of files, that versions.json says what each
+// release's signed cirro-app.json says, and that the site holds nothing but the layout above, with
+// no symbolic links. A .git at the site's root, from checking out the gh-pages branch, is left
+// alone. With `previous`, the path of an earlier copy of versions.json, also checks that every
+// release it listed is still listed, in the same order, with only newer ones before it.
 // Returns the problems found.
 export function verify({ site, previous }) {
   const problems = [];
+  for (const name of readdirSync(site)) {
+    if (name === ".git") continue;
+    if (![".nojekyll", VERSIONS, "releases"].includes(name)) problems.push(`${name} is not part of the site's layout.`);
+    else if (lstatSync(join(site, name)).isSymbolicLink()) return [`${name} is a symbolic link.`];
+  }
   const versions = readVersions(site);
   if (!versions.releases.length) problems.push(`${VERSIONS} lists no releases.`);
   const tags = versions.releases.map((r) => r.tag);
   if (new Set(tags).size !== tags.length) problems.push(`${VERSIONS} lists a release more than once.`);
-  for (const name of readdirSync(site)) {
-    if (![".nojekyll", VERSIONS, "releases"].includes(name)) problems.push(`${name} is not part of the site's layout.`);
-  }
   const releases = join(site, "releases");
   if (existsSync(releases)) {
     for (const name of readdirSync(releases)) {
       if (!tags.includes(name)) problems.push(`releases/${name} is not listed in ${VERSIONS}.`);
+      else if (lstatSync(join(releases, name)).isSymbolicLink()) return [`releases/${name} is a symbolic link.`];
     }
   }
   if (previous) {
@@ -144,6 +154,9 @@ export function verify({ site, previous }) {
       continue;
     }
     const manifest = JSON.parse(readFileSync(manifestFile, "utf8"));
+    for (const key of ["tag", "published", "commit", "repository"]) {
+      if (r[key] !== manifest.release?.[key]) problems.push(`Release ${r.tag}: ${key} in ${VERSIONS} doesn't match its ${MANIFEST}.`);
+    }
     const listed = manifest.files ?? {};
     for (const [path, hash] of Object.entries(listed)) {
       const file = join(folder, ...path.split("/"));
