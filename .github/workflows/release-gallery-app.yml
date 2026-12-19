@@ -134,7 +134,7 @@ jobs:
           path: kit
           persist-credentials: false
 
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v4
         with:
           name: gallery-build
           path: build
@@ -220,7 +220,7 @@ jobs:
           node -e 'for (const r of JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).releases) console.log(r.tag)' \
             "$SITE_DIR/versions.json" | while read -r tag; do
             gh attestation verify "$SITE_DIR/releases/$tag/cirro-app.json" \
-              --owner "$GITHUB_REPOSITORY_OWNER" --signer-workflow "$SIGNER" \
+              --repo "$GITHUB_REPOSITORY" --signer-workflow "$SIGNER" \
               --source-ref "refs/tags/$tag" --deny-self-hosted-runners >/dev/null
             echo "$tag: files and signature match."
           done
