@@ -268,22 +268,23 @@ jobs:
 
       # Every release is deployed again on every deploy, so each is checked again: its files against
       # its cirro-app.json, and that cirro-app.json against a signature from this workflow, at a
-      # commit on the App Kit's main, for its tag. The site must hold only the releases it lists,
-      # and keep every release the live site lists. A change to gh-pages made outside this workflow
-      # stops the deploy.
+      # commit on the App Kit's main, for its tag. The releases' folder must hold only the releases
+      # it lists, and keep every release the live site lists, unchanged. A change to the releases
+      # made outside this workflow stops the deploy. With site-folder gallery, the rest of the site
+      # is the app's own and isn't checked here, apart from symbolic links (next step).
       - name: Check every release
         env:
           GH_TOKEN: ${{ github.token }}
           KIT_REPOSITORY: ${{ job.workflow_repository }}
           SIGNER: ${{ job.workflow_repository }}/${{ job.workflow_file_path }}
         run: |
-          live="$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq .html_url)${SITE_FOLDER:+$SITE_FOLDER/}versions.json"
-          code=$(curl -sS -o previous-versions.json -w '%{http_code}' "$live?deploy=$GITHUB_RUN_ID")
-          case "$code" in
-            200) node kit/tools/publish_release.mjs verify --site "$SITE_DIR" --previous previous-versions.json ;;
-            404) node kit/tools/publish_release.mjs verify --site "$SITE_DIR" ;;
-            *) echo "Couldn't read the live $live: HTTP $code."; exit 1 ;;
-          esac
+          live="$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq .html_url)${SITE_FOLDER:+$SITE_FOLDER/}"
+          node kit/tools/publish_release.mjs fetch-live --url "$live" --to live
+          if [[ -f live/versions.json ]]; then
+            node kit/tools/publish_release.mjs verify --site "$SITE_DIR" --earlier live
+          else
+            node kit/tools/publish_release.mjs verify --site "$SITE_DIR"
+          fi
           node -e 'for (const r of JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).releases) console.log(r.tag)' \
             "$SITE_DIR/versions.json" | while read -r tag; do
             digests=$(gh attestation verify "$SITE_DIR/releases/$tag/cirro-app.json" \
@@ -301,6 +302,17 @@ jobs:
             fi
             echo "$tag: files match, signed at $on_main."
           done
+
+      # The Pages upload follows symbolic links, so one on gh-pages could publish a file from the
+      # runner, such as /proc/self/environ. None is allowed anywhere on the site.
+      - name: Refuse symbolic links
+        run: |
+          links=$(find site -path site/.git -prune -o -type l -print)
+          if [[ -n "$links" ]]; then
+            echo "gh-pages holds symbolic links, which are never deployed:"
+            echo "$links"
+            exit 1
+          fi
 
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
         with:

@@ -5,7 +5,8 @@
 //
 //   node publish_release.mjs publish --build dist --site site --tag v1.4 \
 //        [--commit <sha>] [--repository owner/repo] [--published <ISO date>]
-//   node publish_release.mjs verify --site site [--previous <an earlier versions.json>]
+//   node publish_release.mjs verify --site site [--earlier <folder>]
+//   node publish_release.mjs fetch-live --url https://owner.github.io/repo/ --to <folder>
 //
 // The site layout (format 1), which the gallery reads:
 //
@@ -114,10 +115,11 @@ export function publish({ build, site, tag, commit, repository, published = new 
 // Checks every release on a site against its own list of files, that versions.json says what each
 // release's signed cirro-app.json says, and that the site holds nothing but the layout above, with
 // no symbolic links. A .git at the site's root, from checking out the gh-pages branch, is left
-// alone. With `previous`, the path of an earlier copy of versions.json, also checks that every
-// release it listed is still listed, in the same order, with only newer ones before it.
-// Returns the problems found.
-export function verify({ site, previous }) {
+// alone. With `earlier`, a folder holding an earlier copy of the site's versions.json and of each
+// release's cirro-app.json (as fetch-live writes), also checks that every release it listed is
+// still listed, in the same order, with only newer ones before it, and unchanged: the same
+// published time, commit and cirro-app.json. Returns the problems found.
+export function verify({ site, earlier }) {
   const problems = [];
   for (const name of readdirSync(site)) {
     if (name === ".git") continue;
@@ -135,11 +137,18 @@ export function verify({ site, previous }) {
       else if (lstatSync(join(releases, name)).isSymbolicLink()) return [`releases/${name} is a symbolic link.`];
     }
   }
-  if (previous) {
-    const before = readVersionsFile(previous).releases.map((r) => r.tag);
-    const tail = tags.slice(tags.length - before.length);
-    if (before.length > tags.length || before.some((tag, i) => tail[i] !== tag)) {
-      problems.push(`${VERSIONS} doesn't keep the earlier list of releases (${before.join(", ")}) in order after the newer ones.`);
+  if (earlier) {
+    const before = readVersionsFile(join(earlier, VERSIONS)).releases;
+    const tail = versions.releases.slice(versions.releases.length - before.length);
+    if (before.length > tags.length || before.some((r, i) => tail[i].tag !== r.tag)) {
+      problems.push(`${VERSIONS} doesn't keep the earlier list of releases (${before.map((r) => r.tag).join(", ")}) in order after the newer ones.`);
+    } else {
+      before.forEach((r, i) => {
+        if (tail[i].published !== r.published || tail[i].commit !== r.commit) problems.push(`Release ${r.tag} was published earlier with another time or commit.`);
+        const now = join(site, "releases", r.tag, MANIFEST);
+        const then = join(earlier, "releases", r.tag, MANIFEST);
+        if (!existsSync(now) || sha256(readFileSync(now)) !== sha256(readFileSync(then))) problems.push(`Release ${r.tag}'s ${MANIFEST} is not the one published earlier.`);
+      });
     }
   }
   for (const r of versions.releases) {
@@ -164,10 +173,31 @@ export function verify({ site, previous }) {
       else if (sha256(readFileSync(file)) !== hash) problems.push(`Release ${r.tag}: ${path} does not match its hash.`);
     }
     for (const path of filesUnder(folder)) {
-      if (path !== MANIFEST && !(path in listed)) problems.push(`Release ${r.tag}: ${path} is not in its list of files, so the gallery will not serve it.`);
+      if (path !== MANIFEST && !Object.hasOwn(listed, path)) problems.push(`Release ${r.tag}: ${path} is not in its list of files, so the gallery will not serve it.`);
     }
   }
   return problems;
+}
+
+// Copies a live site's versions.json, and each listed release's cirro-app.json, into `to`, for
+// verify's `earlier`. Returns false, copying nothing, if the site has no versions.json yet.
+export async function fetchLive({ url, to }) {
+  const get = async (path) => {
+    const response = await fetch(new URL(path, url), { cache: "no-store" });
+    if (response.status === 404 && path === VERSIONS) return null;
+    if (!response.ok) throw new Refusal(`Couldn't read ${new URL(path, url)}: HTTP ${response.status}.`);
+    return Buffer.from(await response.arrayBuffer());
+  };
+  const versionsBytes = await get(VERSIONS);
+  if (!versionsBytes) return false;
+  mkdirSync(to, { recursive: true });
+  writeFileSync(join(to, VERSIONS), versionsBytes);
+  for (const r of readVersionsFile(join(to, VERSIONS)).releases) {
+    if (!TAG.test(r.tag ?? "")) throw new Refusal(`The live ${VERSIONS} lists ${JSON.stringify(r.tag)}, which is not a release tag.`);
+    mkdirSync(join(to, "releases", r.tag), { recursive: true });
+    writeFileSync(join(to, "releases", r.tag, MANIFEST), await get(`releases/${r.tag}/${MANIFEST}`));
+  }
+  return true;
 }
 
 function parseArgs(argv) {
@@ -180,7 +210,7 @@ function parseArgs(argv) {
   return args;
 }
 
-function main() {
+async function main() {
   try {
     const args = parseArgs(process.argv.slice(2));
     if (args.command === "publish") {
@@ -194,8 +224,11 @@ function main() {
       for (const p of problems) console.log(p);
       if (problems.length) process.exit(1);
       console.log("Every release matches its list of files.");
+    } else if (args.command === "fetch-live") {
+      if (!/^https:\/\/.+\/$/.test(args.url ?? "")) throw new Refusal(`--url must be the site's https address, ending in "/".`);
+      console.log((await fetchLive(args)) ? `Copied the live list of releases from ${args.url}.` : `${args.url} has no ${VERSIONS} yet.`);
     } else {
-      console.log("Usage:\n  publish_release.mjs publish --build <dir> --site <dir> --tag <tag> [--commit <sha>] [--repository <owner/repo>] [--published <ISO date>]\n  publish_release.mjs verify --site <dir> [--previous <versions.json>]");
+      console.log("Usage:\n  publish_release.mjs publish --build <dir> --site <dir> --tag <tag> [--commit <sha>] [--repository <owner/repo>] [--published <ISO date>]\n  publish_release.mjs verify --site <dir> [--earlier <dir>]\n  publish_release.mjs fetch-live --url <https address ending in /> --to <dir>");
       process.exit(2);
     }
   } catch (e) {
