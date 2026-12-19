@@ -4,23 +4,28 @@ name: release gallery app
 # v<semver> is pushed. See docs/publishing-gallery-apps.md, and templates/gallery-app/ for the
 # caller.
 #
-#   build    npm ci, the build, scan.py, and the gallery and catalog checks of cirro-app.json.
-#            Runs the app's own code, so it gets a read-only token.
-#   publish  adds the build to the gh-pages branch as <site-folder>/releases/<tag>/, with every
-#            file's sha256 in its cirro-app.json, and signs that cirro-app.json. Runs only App Kit
-#            code. A published release is never changed or replaced.
-#   deploy   checks every release on gh-pages against its file list and its signature, then
-#            deploys the whole branch to GitHub Pages.
+#   build    npm ci, the build, and early runs of scan.py and the cirro-app.json checks. Runs the
+#            app's own code, which could change the App Kit's files in this job, so it gets a
+#            read-only token and its checks only save time.
+#   publish  runs only App Kit code: checks again, adds the build to the gh-pages branch as
+#            <site-folder>/releases/<tag>/, with every file's sha256 in its cirro-app.json, and
+#            signs that cirro-app.json. A published release is never changed or replaced.
+#   deploy   checks every release on gh-pages against its file list and its signature, and the
+#            site against the layout and the list of releases it last deployed, then deploys the
+#            whole branch to GitHub Pages.
 #
 # Pages' source is "GitHub Actions", and the gh-pages branch is where published releases are kept:
 # a Pages deploy from Actions publishes exactly the files it is given, so every deploy carries
 # every release. Commits pushed with GITHUB_TOKEN don't start a branch-source Pages build, which
 # is why the deploy is done here.
 #
-# This file's path is the signer that verifiers require:
-#   gh attestation verify cirro-app.json --owner CirroBio \
+# This file is the signer that verifiers require, at a commit on the App Kit's main branch. Any
+# commit of it signs as the same path, so verifiers also check the signer's commit; see "Verifying
+# a release" in docs/publishing-gallery-apps.md:
+#   gh attestation verify cirro-app.json --repo CirroBio/<app> \
 #     --signer-workflow CirroBio/Cirro-app-kit/.github/workflows/release-gallery-app.yml \
 #     --source-ref refs/tags/v<x.y.z> --deny-self-hosted-runners
+# then: the certificate's buildSignerDigest is an ancestor of the App Kit's main.
 
 on:
   workflow_call:
@@ -34,7 +39,7 @@ on:
         type: string
         default: dist
       site-folder:
-        description: Where on the Pages site the releases go. Empty for the site's root; "gallery" for an app whose own site is served from the same Pages.
+        description: Where on the Pages site the releases go. Empty for the site's root, or "gallery" for an app whose own site is served from the same Pages.
         type: string
         default: ""
 
@@ -62,25 +67,25 @@ jobs:
             echo "build-folder \"$BUILD_FOLDER\" must be a relative path inside the repository."
             exit 1
           fi
-          if [[ -n "$SITE_FOLDER" && ! "$SITE_FOLDER" =~ $folder ]]; then
-            echo "site-folder \"$SITE_FOLDER\" must be empty or a relative path, such as gallery."
+          if [[ -n "$SITE_FOLDER" && "$SITE_FOLDER" != gallery ]]; then
+            echo "site-folder must be empty or \"gallery\", not \"$SITE_FOLDER\"."
             exit 1
           fi
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           path: app
           persist-credentials: false
 
       # The App Kit at the same commit as this workflow.
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           path: kit
           persist-credentials: false
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 22
           cache: npm
@@ -94,14 +99,14 @@ jobs:
         working-directory: app
         run: bash -c "$BUILD_COMMAND"
 
-      # Stops the release on any HIGH finding (secrets in code, tokens in storage, ...).
+      # Early runs of the checks the publish job makes, so a failing release stops here.
       - name: Scan
         run: python3 kit/tools/scan.py app
 
       - name: Check cirro-app.json
         run: node kit/tools/check_gallery_app.mjs "app/$BUILD_FOLDER"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: gallery-build
           path: app/${{ inputs.build-folder }}
@@ -127,22 +132,44 @@ jobs:
       TAG: ${{ github.ref_name }}
       SITE_DIR: site${{ inputs.site-folder && '/' || '' }}${{ inputs.site-folder }}
     steps:
-      - uses: actions/checkout@v5
+      # Verifiers accept only releases signed at an App Kit commit on main.
+      - name: Check this App Kit commit is on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KIT_REPOSITORY: ${{ job.workflow_repository }}
+          KIT_SHA: ${{ job.workflow_sha }}
+        run: |
+          status=$(gh api "repos/$KIT_REPOSITORY/compare/$KIT_SHA...main" --jq .status)
+          if [[ "$status" != ahead && "$status" != identical ]]; then
+            echo "release.yml calls $KIT_REPOSITORY at $KIT_SHA, which isn't on its main branch. Pin a commit on main."
+            exit 1
+          fi
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           path: kit
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: gallery-build
           path: build
 
-      # The app's repository, for its gh-pages branch only; none of its code runs here.
-      - uses: actions/checkout@v5
+      # The app's repository: its files are scanned and its gh-pages branch is updated, but none of
+      # its code runs here.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           path: repo
+
+      # The checks that decide the release, made here because the build job's could be changed by
+      # the code they check.
+      - name: Scan
+        run: python3 kit/tools/scan.py repo
+
+      - name: Check cirro-app.json
+        run: node kit/tools/check_gallery_app.mjs build
 
       - name: Check out gh-pages
         working-directory: repo
@@ -163,7 +190,7 @@ jobs:
 
       # SLSA build provenance for one file, the release's cirro-app.json, which lists every other
       # file's sha256. Signed before it is pushed, so a published release always has its signature.
-      - uses: actions/attest@v4
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ env.SITE_DIR }}/releases/${{ env.TAG }}/cirro-app.json
 
@@ -193,41 +220,61 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     env:
+      SITE_FOLDER: ${{ inputs.site-folder }}
       SITE_DIR: site${{ inputs.site-folder && '/' || '' }}${{ inputs.site-folder }}
-      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           path: kit
           persist-credentials: false
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: gh-pages
           path: site
           persist-credentials: false
 
       # Every release is deployed again on every deploy, so each is checked again: its files against
-      # its cirro-app.json, and that cirro-app.json against a signature from this workflow for its
-      # tag. A change to gh-pages made outside this workflow stops the deploy.
+      # its cirro-app.json, and that cirro-app.json against a signature from this workflow, at a
+      # commit on the App Kit's main, for its tag. The site must hold only the releases it lists,
+      # and keep every release the live site lists. A change to gh-pages made outside this workflow
+      # stops the deploy.
       - name: Check every release
         env:
+          GH_TOKEN: ${{ github.token }}
+          KIT_REPOSITORY: ${{ job.workflow_repository }}
           SIGNER: ${{ job.workflow_repository }}/${{ job.workflow_file_path }}
         run: |
-          node kit/tools/publish_release.mjs verify --site "$SITE_DIR"
+          live="$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq .html_url)${SITE_FOLDER:+$SITE_FOLDER/}versions.json"
+          code=$(curl -sS -o previous-versions.json -w '%{http_code}' "$live?deploy=$GITHUB_RUN_ID")
+          case "$code" in
+            200) node kit/tools/publish_release.mjs verify --site "$SITE_DIR" --previous previous-versions.json ;;
+            404) node kit/tools/publish_release.mjs verify --site "$SITE_DIR" ;;
+            *) echo "Couldn't read the live $live: HTTP $code."; exit 1 ;;
+          esac
           node -e 'for (const r of JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).releases) console.log(r.tag)' \
             "$SITE_DIR/versions.json" | while read -r tag; do
-            gh attestation verify "$SITE_DIR/releases/$tag/cirro-app.json" \
+            digests=$(gh attestation verify "$SITE_DIR/releases/$tag/cirro-app.json" \
               --repo "$GITHUB_REPOSITORY" --signer-workflow "$SIGNER" \
-              --source-ref "refs/tags/$tag" --deny-self-hosted-runners >/dev/null
-            echo "$tag: files and signature match."
+              --source-ref "refs/tags/$tag" --deny-self-hosted-runners \
+              --format json --jq '.[].verificationResult.signature.certificate.buildSignerDigest')
+            on_main=
+            for digest in $digests; do
+              status=$(gh api "repos/$KIT_REPOSITORY/compare/$digest...main" --jq .status)
+              if [[ "$status" == ahead || "$status" == identical ]]; then on_main=$digest; fi
+            done
+            if [[ -z "$on_main" ]]; then
+              echo "$tag: signed by $SIGNER at $digests, which isn't on the App Kit's main branch."
+              exit 1
+            fi
+            echo "$tag: files match, signed at $on_main."
           done
 
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
         with:
           path: site
 
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5

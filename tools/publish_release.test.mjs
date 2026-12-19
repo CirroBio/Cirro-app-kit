@@ -60,3 +60,28 @@ test("verify finds files changed after publishing", () => {
   assert.match(problems.join("\n"), /index.html does not match/);
   assert.match(problems.join("\n"), /extra.js is not in its list/);
 });
+
+test("verify refuses files outside the layout and unlisted releases", () => {
+  const site = mkdtempSync(join(tmpdir(), "site-"));
+  publish({ build: build({ "index.html": "a" }), site, tag: "v1" });
+  mkdirSync(join(site, "releases/v0"));
+  writeFileSync(join(site, "releases/v0/index.html"), "old");
+  writeFileSync(join(site, "extra.html"), "x");
+  const problems = verify({ site }).join("\n");
+  assert.match(problems, /releases\/v0 is not listed/);
+  assert.match(problems, /extra.html is not part of the site's layout/);
+});
+
+test("verify finds a list of releases rolled back from an earlier one", () => {
+  const site = mkdtempSync(join(tmpdir(), "site-"));
+  publish({ build: build({ "index.html": "a" }), site, tag: "v1" });
+  publish({ build: build({ "index.html": "b" }), site, tag: "v2" });
+  const earlier = join(mkdtempSync(join(tmpdir(), "previous-")), "versions.json");
+  writeFileSync(earlier, readFileSync(join(site, "versions.json")));
+  publish({ build: build({ "index.html": "c" }), site, tag: "v3" });
+  assert.deepEqual(verify({ site, previous: earlier }), []);
+
+  const rolledBack = mkdtempSync(join(tmpdir(), "site-"));
+  publish({ build: build({ "index.html": "a" }), site: rolledBack, tag: "v1" });
+  assert.match(verify({ site: rolledBack, previous: earlier }).join(), /doesn't keep the earlier list/);
+});

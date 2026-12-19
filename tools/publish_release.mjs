@@ -5,7 +5,7 @@
 //
 //   node publish_release.mjs publish --build dist --site site --tag v1.4 \
 //        [--commit <sha>] [--repository owner/repo] [--published <ISO date>]
-//   node publish_release.mjs verify --site site
+//   node publish_release.mjs verify --site site [--previous <an earlier versions.json>]
 //
 // The site layout (format 1), which the gallery reads:
 //
@@ -54,7 +54,10 @@ function filesUnder(root) {
 
 function readVersions(site) {
   const file = join(site, VERSIONS);
-  if (!existsSync(file)) return { format: FORMAT, releases: [] };
+  return existsSync(file) ? readVersionsFile(file) : { format: FORMAT, releases: [] };
+}
+
+function readVersionsFile(file) {
   const versions = JSON.parse(readFileSync(file, "utf8"));
   if (versions.format !== FORMAT || !Array.isArray(versions.releases)) {
     throw new Refusal(`${file} is not a format ${FORMAT} list of releases.`);
@@ -103,11 +106,32 @@ export function publish({ build, site, tag, commit, repository, published = new 
   return { tag, fingerprint: sha256(manifest), files: Object.keys(listed).length };
 }
 
-// Checks every release on a site against its own list of files. Returns the problems found.
-export function verify({ site }) {
+// Checks every release on a site against its own list of files, and that the site holds nothing
+// but the layout above. With `previous`, the path of an earlier copy of versions.json, also checks
+// that every release it listed is still listed, in the same order, with only newer ones before it.
+// Returns the problems found.
+export function verify({ site, previous }) {
   const problems = [];
   const versions = readVersions(site);
   if (!versions.releases.length) problems.push(`${VERSIONS} lists no releases.`);
+  const tags = versions.releases.map((r) => r.tag);
+  if (new Set(tags).size !== tags.length) problems.push(`${VERSIONS} lists a release more than once.`);
+  for (const name of readdirSync(site)) {
+    if (![".nojekyll", VERSIONS, "releases"].includes(name)) problems.push(`${name} is not part of the site's layout.`);
+  }
+  const releases = join(site, "releases");
+  if (existsSync(releases)) {
+    for (const name of readdirSync(releases)) {
+      if (!tags.includes(name)) problems.push(`releases/${name} is not listed in ${VERSIONS}.`);
+    }
+  }
+  if (previous) {
+    const before = readVersionsFile(previous).releases.map((r) => r.tag);
+    const tail = tags.slice(tags.length - before.length);
+    if (before.length > tags.length || before.some((tag, i) => tail[i] !== tag)) {
+      problems.push(`${VERSIONS} doesn't keep the earlier list of releases (${before.join(", ")}) in order after the newer ones.`);
+    }
+  }
   for (const r of versions.releases) {
     const folder = join(site, ...String(r.path).split("/").filter(Boolean));
     if (!TAG.test(r.tag) || r.path !== `releases/${r.tag}/`) {
@@ -158,7 +182,7 @@ function main() {
       if (problems.length) process.exit(1);
       console.log("Every release matches its list of files.");
     } else {
-      console.log("Usage:\n  publish_release.mjs publish --build <dir> --site <dir> --tag <tag> [--commit <sha>] [--repository <owner/repo>] [--published <ISO date>]\n  publish_release.mjs verify --site <dir>");
+      console.log("Usage:\n  publish_release.mjs publish --build <dir> --site <dir> --tag <tag> [--commit <sha>] [--repository <owner/repo>] [--published <ISO date>]\n  publish_release.mjs verify --site <dir> [--previous <versions.json>]");
       process.exit(2);
     }
   } catch (e) {
