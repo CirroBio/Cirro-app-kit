@@ -80,6 +80,8 @@ The app's `release.yml` calls the App Kit's [`release-gallery-app.yml`](../.gith
 
 A tag that is already published is refused, and the run fails. To change a release, push a new tag. A tag that isn't `v<semver>` is refused before anything is built.
 
+If the push to `gh-pages` fails after the release was signed, the run fails and nothing is published. The signature stays: it names a `cirro-app.json` that was never served, so the catalog can't list it, but it can't be deleted either. Re-running the run builds and signs a second `cirro-app.json` for the same tag, and that one is published. Rather than re-running, you can push a new tag.
+
 Releases publish one at a time. If a third tag is pushed while one release is publishing and another is waiting, GitHub cancels the waiting run; re-run it from the Actions tab.
 
 ### Why the gh-pages branch and the Actions source both
@@ -91,9 +93,9 @@ Because every deploy republishes every release, the deploy job checks the site a
 - every listed release's files match its `cirro-app.json`, and its entry in `versions.json` (`published`, `commit`, `repository`) matches that `cirro-app.json`'s `release`;
 - that `cirro-app.json` is signed by the release workflow for the release's tag, on a GitHub-hosted runner, at an App Kit commit on `main`;
 - the folder holds only `.nojekyll`, `versions.json` and the listed releases under `releases/`, with no symbolic links and no names starting with `.git` (the checkout's own `.git` at the site's root aside);
-- `versions.json` still lists every release the live site lists, in the same order, with only newer releases before them.
+- `versions.json` still lists every release the live site lists, in the same order, with only newer releases before them, and each with the same published time, commit and `cirro-app.json` as the live site serves.
 
-Anything outside `gallery/`, for an app with its own site, isn't checked.
+Across the whole site, the deploy also refuses symbolic links: the Pages upload follows them. Apart from that, anything outside `gallery/`, for an app with its own site, isn't checked.
 
 ### An app with its own site on the same Pages
 
