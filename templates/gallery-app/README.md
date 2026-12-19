@@ -14,4 +14,4 @@ Starting files for a Cirro gallery app kept in its own public GitHub repository 
 
 **Licence.** The template carries no licence. An app keeps the licence its repository already has, and its README's last section names it. A new repository without one needs its owner to choose one before it goes public.
 
-**The pin.** `release.yml` names an App Kit commit. Move it to a newer commit only after reviewing what changed in [`release-gallery-app.yml`](../../.github/workflows/release-gallery-app.yml) and the tools it runs. Every pinned commit signs as the same workflow path, so moving the pin doesn't affect listing.
+**The pin.** `release.yml` names an App Kit commit, which must be on the App Kit's `main` branch. The release workflow refuses to sign from any other commit, and the catalog lists only releases signed at a commit on `main`. Move the pin only after reviewing what changed in [`release-gallery-app.yml`](../../.github/workflows/release-gallery-app.yml) and the tools it runs.

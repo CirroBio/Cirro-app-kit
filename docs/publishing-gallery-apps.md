@@ -72,11 +72,11 @@ git tag v1.4.0
 git push origin v1.4.0
 ```
 
-The app's `release.yml` calls the App Kit's [`release-gallery-app.yml`](../.github/workflows/release-gallery-app.yml) at its pinned commit, which runs three jobs:
+The app's `release.yml` calls the App Kit's [`release-gallery-app.yml`](../.github/workflows/release-gallery-app.yml) at its pinned commit, which must be on the App Kit's `main` branch. The workflow runs three jobs:
 
-1. **Build**, with a read-only token: `npm ci`, the build command, [`tools/scan.py`](../tools/scan.py) (stops on any HIGH finding), and [`tools/check_gallery_app.mjs`](../tools/check_gallery_app.mjs) (stops on a `cirro-app.json` the gallery would refuse or the catalog couldn't list).
-2. **Publish**, which runs only App Kit code: adds the build to the `gh-pages` branch as `releases/<tag>/` with [`tools/publish_release.mjs`](../tools/publish_release.mjs), signs that release's `cirro-app.json` with [`actions/attest`](https://github.com/actions/attest) (SLSA build provenance, one subject), and pushes the branch. The release's fingerprint is in the run's summary.
-3. **Deploy**: checks every release on `gh-pages` against its file list and its signature, then deploys the whole branch to GitHub Pages.
+1. **Build**, with a read-only token: `npm ci` and the build command, then early runs of the checks below, so a failing release stops quickly. These early checks are advisory: the app's own code runs in this job and could change them.
+2. **Publish**, which runs only App Kit code. It refuses to sign from an App Kit commit that isn't on `main`. It then makes the checks that decide the release: [`tools/scan.py`](../tools/scan.py) on the repository (stops on any HIGH finding) and [`tools/check_gallery_app.mjs`](../tools/check_gallery_app.mjs) on the build (stops on a `cirro-app.json` the gallery would refuse or the catalog couldn't list). It adds the build to the `gh-pages` branch as `releases/<tag>/` with [`tools/publish_release.mjs`](../tools/publish_release.mjs), signs that release's `cirro-app.json` with [`actions/attest`](https://github.com/actions/attest) (SLSA build provenance, one subject), and pushes the branch. The release's fingerprint is in the run's summary.
+3. **Deploy**: checks the whole `gh-pages` site (below), then deploys it to GitHub Pages.
 
 A tag that is already published is refused, and the run fails. To change a release, push a new tag. A tag that isn't `v<semver>` is refused before anything is built.
 
@@ -86,11 +86,18 @@ Releases publish one at a time. If a third tag is pushed while one release is pu
 
 A Pages deploy from GitHub Actions publishes exactly the files it is given, so each deploy has to carry every earlier release. Those releases need a home that doesn't expire: the `gh-pages` branch. The site isn't served from the branch directly, because commits pushed with the workflow's own token don't start a branch-source Pages build. Deploying from Actions also means the `github-pages` environment can be limited to `v*` tags.
 
-Because every deploy republishes every release, the deploy job checks each one again, files and signature, and stops if anything on `gh-pages` was changed outside the release workflow.
+Because every deploy republishes every release, the deploy job checks the site again before deploying it, and stops on any problem. Within the releases' folder (the site's root, or `gallery/`), it checks that:
+
+- every listed release's files match its `cirro-app.json`;
+- that `cirro-app.json` is signed by the release workflow for the release's tag, on a GitHub-hosted runner, at an App Kit commit on `main`;
+- the folder holds only `.nojekyll`, `versions.json` and the listed releases under `releases/`;
+- `versions.json` still lists every release the live site lists, in the same order, with only newer releases before them.
+
+Anything outside `gallery/`, for an app with its own site, isn't checked.
 
 ### An app with its own site on the same Pages
 
-An app whose standalone site uses the same Pages publishes its gallery releases under `gallery/`: set `site-folder: gallery` in `release.yml`. The catalog entry's `site` is then `https://<owner>.github.io/<repository>/gallery/`.
+An app whose standalone site uses the same Pages publishes its gallery releases under `gallery/`: set `site-folder: gallery` in `release.yml`. That is the only other value `site-folder` takes. The catalog entry's `site` is then `https://<owner>.github.io/<repository>/gallery/`.
 
 The `gh-pages` branch is then the whole site, and every workflow that changes it deploys all of it:
 
@@ -99,30 +106,45 @@ The `gh-pages` branch is then the whole site, and every workflow that changes it
 
 Otherwise the site's deploy would erase the gallery releases, or a release's deploy would erase the site.
 
+### A site published before this workflow
+
+Releases published another way, including with an earlier App Kit template that ran in the app's own workflow, aren't signed by the release workflow. The deploy job stops on them. Before the first release with this workflow, start a fresh `gh-pages` branch, holding only the app's own site if it has one, and release again under new tags. Pointers pinned to an old release stop working once it is gone, so update them to the new release.
+
 ## The listing rule
 
 The public app catalog lists a release only when all of these hold:
 
 1. The repository is public in the CirroBio organization.
-2. The release's `cirro-app.json` on the site has a valid attestation: owner CirroBio, signed by `CirroBio/Cirro-app-kit/.github/workflows/release-gallery-app.yml`, source ref `refs/tags/v<x.y.z>`, built on a GitHub-hosted runner.
+2. The release's `cirro-app.json` on the site has a valid attestation: from the app's own repository, signed by `CirroBio/Cirro-app-kit/.github/workflows/release-gallery-app.yml` at a commit on the App Kit's `main` branch, with source ref `refs/tags/v<x.y.z>`, built on a GitHub-hosted runner.
 3. Every file that `cirro-app.json` lists is served with its SHA-256.
 4. CodeQL default setup is on, and its last analysis of the default branch is under 30 days old. Scheduled scans stop after six months without activity, so a quiet repository needs a push now and then.
 5. There are no open code-scanning alerts of high or critical security severity.
 6. Secret scanning is on, with no open alerts.
 7. `cirro-app.json` has `name`, `description` and `icon`.
 
-The catalog lists the newest release that passes, and pins it by tag and fingerprint: the gallery opens exactly that release. If a newer release fails, the one before it stays listed, and the app's page says why. OpenSSF Scorecard and Dependabot results are shown on the app's page and don't decide listing.
+The catalog lists the newest release that passes, and pins it by tag and fingerprint: the gallery opens exactly that release.
+- Items 2, 3 and 7 belong to one release. If a newer release fails them, the one before it stays listed, and the app's page says why.
+- Items 1, 4, 5 and 6 belong to the repository as it is now. If any fails, the app comes off the list until it passes again. So does a listed release whose served files no longer match.
+
+ OpenSSF Scorecard and Dependabot results are shown on the app's page and don't decide listing.
 
 ## Verifying a release
 
-Anyone can check a release the way the catalog does. Download its `cirro-app.json` and verify the signature:
+Anyone can check a release the way the catalog does. Download its `cirro-app.json` (for an app with `site-folder: gallery`, the path starts `gallery/releases/`), verify the signature, and read the App Kit commit that signed it:
 
 ```bash
 curl -sO https://cirrobio.github.io/<repository>/releases/v1.4.0/cirro-app.json
-gh attestation verify cirro-app.json --owner CirroBio \
+gh attestation verify cirro-app.json --repo CirroBio/<repository> \
   --signer-workflow CirroBio/Cirro-app-kit/.github/workflows/release-gallery-app.yml \
   --source-ref refs/tags/v1.4.0 \
-  --deny-self-hosted-runners
+  --deny-self-hosted-runners \
+  --format json --jq '.[].verificationResult.signature.certificate.buildSignerDigest'
+```
+
+`--signer-workflow` matches the workflow's path at any commit, including a branch or a fork with the checks removed. So check that the commit printed is on the App Kit's `main`: this prints `ahead` or `identical` for a commit on `main`, and `behind` or `diverged` for any other.
+
+```bash
+gh api repos/CirroBio/Cirro-app-kit/compare/<commit>...main --jq .status
 ```
 
 Then check each file it lists: its `files` maps each path in the release to its SHA-256. `node tools/publish_release.mjs verify --site <folder>` does this for a copy of the whole site.
