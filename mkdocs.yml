@@ -15,6 +15,7 @@ watch:
   - CONTRIBUTING.md
   - reference
   - templates/app/README.md
+  - templates/gallery-app/README.md
 hooks:
   - site-hooks/pages.py
 
@@ -91,6 +92,7 @@ nav:
   - Shipping:
       - Deployment: docs/deployment.md
       - Publishing gallery apps: docs/publishing-gallery-apps.md
+      - Gallery app repository template: templates/gallery-app/README.md
       - Connecting to tenants: docs/connecting-to-tenants.md
       - Security checklist: docs/security-checklist.md
       - Troubleshooting: docs/troubleshooting.md

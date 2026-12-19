@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { check } from "./check_gallery_app.mjs";
 
-const READY = { entry: "index.html", protocol: [1], name: "Cytometer QC", description: "Tracks bead QC runs on each cytometer over time.", icon: "icon.svg" };
+const READY = { entry: "index.html", protocol: [1], name: "Plate viewer", description: "Shows the wells of a plate and the samples in each.", icon: "icon.svg" };
 
 function build(manifest, files = { "index.html": "<p>app</p>", "icon.svg": "<svg/>" }) {
   const dir = mkdtempSync(join(tmpdir(), "build-"));
