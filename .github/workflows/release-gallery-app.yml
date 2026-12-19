@@ -1,0 +1,233 @@
+name: release gallery app
+
+# Releases a Cirro gallery app from its own repository: called by the app's workflow when a tag
+# v<semver> is pushed. See docs/publishing-gallery-apps.md, and templates/gallery-app/ for the
+# caller.
+#
+#   build    npm ci, the build, scan.py, and the gallery and catalog checks of cirro-app.json.
+#            Runs the app's own code, so it gets a read-only token.
+#   publish  adds the build to the gh-pages branch as <site-folder>/releases/<tag>/, with every
+#            file's sha256 in its cirro-app.json, and signs that cirro-app.json. Runs only App Kit
+#            code. A published release is never changed or replaced.
+#   deploy   checks every release on gh-pages against its file list and its signature, then
+#            deploys the whole branch to GitHub Pages.
+#
+# Pages' source is "GitHub Actions", and the gh-pages branch is where published releases are kept:
+# a Pages deploy from Actions publishes exactly the files it is given, so every deploy carries
+# every release. Commits pushed with GITHUB_TOKEN don't start a branch-source Pages build, which
+# is why the deploy is done here.
+#
+# This file's path is the signer that verifiers require:
+#   gh attestation verify cirro-app.json --owner CirroBio \
+#     --signer-workflow CirroBio/Cirro-app-kit/.github/workflows/release-gallery-app.yml \
+#     --source-ref refs/tags/v<x.y.z> --deny-self-hosted-runners
+
+on:
+  workflow_call:
+    inputs:
+      build-command:
+        description: The command that builds the app, run after npm ci.
+        type: string
+        default: npm run build
+      build-folder:
+        description: The folder the build writes, relative to the repository root.
+        type: string
+        default: dist
+      site-folder:
+        description: Where on the Pages site the releases go. Empty for the site's root; "gallery" for an app whose own site is served from the same Pages.
+        type: string
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      # Read from the environment, never written into a script, so a crafted tag can't run commands.
+      TAG: ${{ github.ref_name }}
+      BUILD_COMMAND: ${{ inputs.build-command }}
+      BUILD_FOLDER: ${{ inputs.build-folder }}
+      SITE_FOLDER: ${{ inputs.site-folder }}
+    steps:
+      - name: Check the tag and inputs
+        run: |
+          if [[ "$GITHUB_REF_TYPE" != tag || ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "A release comes from a tag v<semver>, such as v1.2.0; this run is for $GITHUB_REF."
+            exit 1
+          fi
+          folder='^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$'
+          if [[ ! "$BUILD_FOLDER" =~ $folder ]]; then
+            echo "build-folder \"$BUILD_FOLDER\" must be a relative path inside the repository."
+            exit 1
+          fi
+          if [[ -n "$SITE_FOLDER" && ! "$SITE_FOLDER" =~ $folder ]]; then
+            echo "site-folder \"$SITE_FOLDER\" must be empty or a relative path, such as gallery."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v5
+        with:
+          path: app
+          persist-credentials: false
+
+      # The App Kit at the same commit as this workflow.
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: kit
+          persist-credentials: false
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install
+        working-directory: app
+        run: npm ci --no-audit --no-fund
+
+      - name: Build
+        working-directory: app
+        run: bash -c "$BUILD_COMMAND"
+
+      # Stops the release on any HIGH finding (secrets in code, tokens in storage, ...).
+      - name: Scan
+        run: python3 kit/tools/scan.py app
+
+      - name: Check cirro-app.json
+        run: node kit/tools/check_gallery_app.mjs "app/$BUILD_FOLDER"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gallery-build
+          path: app/${{ inputs.build-folder }}
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # push the gh-pages branch
+      id-token: write # sign the attestation
+      attestations: write # store it
+    # One publish at a time, so two releases can't race to update versions.json. GitHub keeps one
+    # waiting job per group: a third release pushed while one is publishing and one is waiting
+    # cancels the waiting one, whose run must then be re-run.
+    concurrency:
+      group: gh-pages-publish
+      cancel-in-progress: false
+    env:
+      TAG: ${{ github.ref_name }}
+      SITE_DIR: site${{ inputs.site-folder && '/' || '' }}${{ inputs.site-folder }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: kit
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v5
+        with:
+          name: gallery-build
+          path: build
+
+      # The app's repository, for its gh-pages branch only; none of its code runs here.
+      - uses: actions/checkout@v5
+        with:
+          path: repo
+
+      - name: Check out gh-pages
+        working-directory: repo
+        run: |
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null; then
+            git fetch --depth=1 origin gh-pages
+            git worktree add ../site FETCH_HEAD
+          else
+            git worktree add --orphan -b gh-pages ../site
+          fi
+
+      - name: Add the release
+        run: |
+          node kit/tools/publish_release.mjs publish \
+            --build build --site "$SITE_DIR" --tag "$TAG" \
+            --commit "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY" | tee -a "$GITHUB_STEP_SUMMARY"
+          node kit/tools/publish_release.mjs verify --site "$SITE_DIR"
+
+      # SLSA build provenance for one file, the release's cirro-app.json, which lists every other
+      # file's sha256. Signed before it is pushed, so a published release always has its signature.
+      - uses: actions/attest@v4
+        with:
+          subject-path: ${{ env.SITE_DIR }}/releases/${{ env.TAG }}/cirro-app.json
+
+      - name: Push gh-pages
+        working-directory: site
+        run: |
+          git add -A
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -qm "Publish release $TAG"
+          git push origin HEAD:gh-pages
+
+  deploy:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      attestations: read # verify the releases' signatures
+      pages: write
+      id-token: write
+    # Deploys go one at a time, and each deploys gh-pages as it is when the deploy starts, so the
+    # last deploy carries every release published before it.
+    concurrency:
+      group: gh-pages-deploy
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    env:
+      SITE_DIR: site${{ inputs.site-folder && '/' || '' }}${{ inputs.site-folder }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: kit
+          persist-credentials: false
+
+      - uses: actions/checkout@v5
+        with:
+          ref: gh-pages
+          path: site
+          persist-credentials: false
+
+      # Every release is deployed again on every deploy, so each is checked again: its files against
+      # its cirro-app.json, and that cirro-app.json against a signature from this workflow for its
+      # tag. A change to gh-pages made outside this workflow stops the deploy.
+      - name: Check every release
+        env:
+          SIGNER: ${{ job.workflow_repository }}/${{ job.workflow_file_path }}
+        run: |
+          node kit/tools/publish_release.mjs verify --site "$SITE_DIR"
+          node -e 'for (const r of JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).releases) console.log(r.tag)' \
+            "$SITE_DIR/versions.json" | while read -r tag; do
+            gh attestation verify "$SITE_DIR/releases/$tag/cirro-app.json" \
+              --owner "$GITHUB_REPOSITORY_OWNER" --signer-workflow "$SIGNER" \
+              --source-ref "refs/tags/$tag" --deny-self-hosted-runners >/dev/null
+            echo "$tag: files and signature match."
+          done
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - id: deployment
+        uses: actions/deploy-pages@v4
