@@ -298,18 +298,22 @@ async function registryManifest(name, version) {
 
 // A package name by npm's rules (upper case allowed, as old packages have it). Nothing in it needs
 // encoding in a registry URL, so a name like "lod%61sh", which the registry decodes to "lodash"
-// while OSV-Scanner looks up the name as written, can't pass.
-const NAME = String.raw`(?:@[a-zA-Z0-9~-][a-zA-Z0-9._~-]*\/)?[a-zA-Z0-9~-][a-zA-Z0-9._~-]*`;
+// while OSV-Scanner looks up the name as written, can't pass. Neither the scope nor the name may
+// be "node_modules", so a key can't be read as two different packages.
+const NAME = String.raw`(?:@(?!node_modules\/)[a-zA-Z0-9~-][a-zA-Z0-9._~-]*\/)?(?!node_modules(?![a-zA-Z0-9._~-]))[a-zA-Z0-9~-][a-zA-Z0-9._~-]*`;
 const PACKAGE_NAME = new RegExp(`^${NAME}$`);
 const VERSION = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/;
 // A lockfile key npm ci installs from the registry: node_modules/<name>, nested any depth. npm
 // installs a key as a path and follows links in it, so any other key could write elsewhere; a
 // name can't be "." or "..".
 const LOCKFILE_KEY = new RegExp(`^node_modules/${NAME}(/node_modules/${NAME})*$`);
+// The name a key installs, as npm and OSV-Scanner read it: the whole name at the end of the key,
+// scope included.
+const INSTALLED_NAME = new RegExp(`(?:^|/)node_modules/(${NAME})$`);
+const installedName = (path) => path.match(INSTALLED_NAME)[1];
 // The lockfile path of the package an installed package sits inside: "node_modules/a" for
-// "node_modules/a/node_modules/b", and "" (the app itself) for "node_modules/a".
-const parentPath = (path) => path.slice(0, Math.max(0, path.lastIndexOf("/node_modules/")));
-const installedName = (path) => path.slice(path.lastIndexOf("node_modules/") + "node_modules/".length);
+// "node_modules/a/node_modules/@s/b", and "" (the app itself) for "node_modules/@s/b".
+const parentPath = (path) => path.slice(0, Math.max(0, path.length - `/node_modules/${installedName(path)}`.length));
 
 // Ties every package the build installs to the package OSV-Scanner checks under its name and
 // version. Each comes from the public npm registry at the address for that name and version, with
@@ -335,7 +339,7 @@ export async function checkLockfile(source, lookup = registryManifest) {
     if (entry.inBundle) {
       if (entry.resolved !== undefined || entry.integrity !== undefined) { problems.push(`${path}: bundled in another package, but has its own resolved or integrity, so npm would download it.`); continue; }
       let top = path;
-      while (lock.packages[parentPath(top)]?.inBundle) top = parentPath(top);
+      while (parentPath(top) && lock.packages[parentPath(top)].inBundle) top = parentPath(top);
       bundled.push({ path, bundler: parentPath(top), name: installedName(top) });
       continue;
     }

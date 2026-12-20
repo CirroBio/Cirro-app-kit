@@ -204,6 +204,34 @@ test("refuses a name that isn't npm's, a name other than its path's, and an odd 
   ]);
 });
 
+// Read from its last "node_modules/", "node_modules/@node_modules/lodash" would be checked as
+// lodash, while npm installs it and OSV-Scanner looks it up as @node_modules/lodash.
+test("refuses node_modules as a scope or a name, and reads a scoped name whole", async () => {
+  const lodash = fromRegistry("lodash", "4.17.15");
+  const dir = repository({ "package-lock.json": lockfile({
+    "node_modules/@node_modules/lodash": lodash,
+    "node_modules/a/node_modules/@node_modules/lodash": lodash,
+    "node_modules/node_modules": fromRegistry("node_modules", "1.0.0"),
+    "node_modules/@s/b": fromRegistry("@s/b", "1.0.0"),
+    "node_modules/@s/b/node_modules/@t/c": fromRegistry("@t/c", "1.0.0"),
+    "node_modules/@s/b/node_modules/@u/kid": { version: "1.0.0", inBundle: true },
+    "": { name: "app", version: "1.0.0", inBundle: true },
+    "node_modules/top": { version: "1.0.0", inBundle: true },
+  }) });
+  const lookups = [];
+  const lookup = async (name, version) => {
+    lookups.push(name);
+    return { ...(await registry(name)), bundleDependencies: name === "@s/b" ? ["@u/kid"] : undefined };
+  };
+  assert.deepEqual((await checkLockfile(dir, lookup)).problems, [
+    "node_modules/@node_modules/lodash: not a node_modules/<package name> path, with a name by npm's rules, which is the only kind npm ci installs from the registry.",
+    "node_modules/a/node_modules/@node_modules/lodash: not a node_modules/<package name> path, with a name by npm's rules, which is the only kind npm ci installs from the registry.",
+    "node_modules/node_modules: not a node_modules/<package name> path, with a name by npm's rules, which is the only kind npm ci installs from the registry.",
+    "node_modules/top: marked as bundled, but the app itself bundles nothing.",
+  ]);
+  assert.deepEqual(lookups.sort(), ["@s/b", "@t/c"]);
+});
+
 test("refuses an integrity with a second hash, which npm would accept a tarball for", async () => {
   const dir = repository({ "package-lock.json": lockfile({ "node_modules/is-number": fromRegistry("is-number", "7.0.0", "sha512-is-number sha512-evil") }) });
   assert.deepEqual((await checkLockfile(dir, registry)).problems, ["node_modules/is-number: its integrity must be one hash."]);
