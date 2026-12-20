@@ -1,8 +1,8 @@
 name: release
 
 # Releases the app when a tag v<semver> is pushed, such as v1.2.0: the App Kit's release workflow
-# builds it, checks it, publishes it to this repository's GitHub Pages site as releases/<tag>/,
-# and signs it. A published release is never changed; to change one, push a new tag.
+# builds it, checks and scans it, publishes it to this repository's GitHub Pages site as
+# releases/<tag>/, and signs it. A failed scan stops the release. A published release is never changed; to change one, push a new tag.
 #
 # The App Kit is pinned to a commit on its main branch: releases signed at any other commit are
 # refused. Move the pin only to a commit on main that you have reviewed.

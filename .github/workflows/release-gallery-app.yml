@@ -7,9 +7,11 @@ name: release gallery app
 #   build    npm ci, the build, and early runs of scan.py and the cirro-app.json checks. Runs the
 #            app's own code, which could change the App Kit's files in this job, so it gets a
 #            read-only token and its checks only save time.
-#   publish  runs only App Kit code: checks again, adds the build to the gh-pages branch as
-#            <site-folder>/releases/<tag>/, with every file's sha256 in its cirro-app.json, and
-#            signs that cirro-app.json. A published release is never changed or replaced.
+#   publish  runs only App Kit code: checks again, runs the scans (malware, dependencies, secrets,
+#            code, licence) and writes a bill of materials, adds the build to the gh-pages branch
+#            as <site-folder>/releases/<tag>/, with every file's sha256 and the scan results in its
+#            cirro-app.json, and signs that cirro-app.json. A failed scan stops the release before
+#            it is signed. A published release is never changed or replaced.
 #   deploy   checks every release on gh-pages against its file list and its signature, and the
 #            site against the layout and the list of releases it last deployed, then deploys the
 #            whole branch to GitHub Pages.
@@ -124,7 +126,7 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 40
     permissions:
       contents: write # push the gh-pages branch
       id-token: write # sign the attestation
@@ -183,6 +185,18 @@ jobs:
       - name: Check cirro-app.json
         run: node kit/tools/check_gallery_app.mjs build
 
+      # The scans the catalog's listing rule requires, with their results and an SPDX bill of
+      # materials written to scans/. Each tool runs in a container image pinned by digest (CodeQL
+      # from a bundle pinned by sha256) with the source and build mounted read-only, and none runs
+      # anything from the app's repository; see tools/scan_release.mjs. A failed scan stops the
+      # release here, before anything is signed.
+      - name: Scan for malware, vulnerable dependencies, secrets, unsafe code and a licence
+        env:
+          KIT_SHA: ${{ job.workflow_sha }}
+        run: |
+          node kit/tools/scan_release.mjs --source repo --build build --out scans \
+            --name "$GITHUB_REPOSITORY" --version "$TAG" --kit-commit "$KIT_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Check out gh-pages
         working-directory: repo
         env:
@@ -202,7 +216,8 @@ jobs:
         run: |
           node kit/tools/publish_release.mjs publish \
             --build build --site "$SITE_DIR" --tag "$TAG" \
-            --commit "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY" | tee -a "$GITHUB_STEP_SUMMARY"
+            --commit "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY" \
+            --scans scans/scans.json --bom scans/sbom.spdx.json | tee -a "$GITHUB_STEP_SUMMARY"
           node kit/tools/publish_release.mjs verify --site "$SITE_DIR"
 
       # Checks the commit, not the working files: a fresh checkout of it, as the deploy job will see
@@ -217,7 +232,7 @@ jobs:
           node ../kit/tools/publish_release.mjs verify --site "../$CHECKED_DIR"
 
       # SLSA build provenance for one file, the release's cirro-app.json, which lists every other
-      # file's sha256. Signed before it is pushed, so a published release always has its signature.
+      # file's sha256 (the bill of materials among them) and the scan results. Signed before it is pushed, so a published release always has its signature.
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ env.CHECKED_DIR }}/releases/${{ env.TAG }}/cirro-app.json

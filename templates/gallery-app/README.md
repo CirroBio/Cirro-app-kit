@@ -12,6 +12,6 @@ Starting files for a Cirro gallery app kept in its own public GitHub repository 
 | [`reviews/`](repository/reviews) | Where review records go |
 | [`docs/media/screenshot.png`](repository/docs/media/screenshot.png) | A placeholder: replace it with a screenshot of the app |
 
-**Licence.** The template carries no licence. An app keeps the licence its repository already has, and its README's last section names it. A new repository without one needs its owner to choose one before it goes public.
+**Licence.** The template carries no licence. An app keeps the licence its repository already has, and its README's last section names it. A release needs an open-source licence in a `LICENSE` (or `LICENCE`, `COPYING`) file at the top of the repository, holding that licence's text alone: the release workflow's licence scan fails without one. A new repository without one needs its owner to choose one before its first release.
 
 **The pin.** `release.yml` names an App Kit commit, which must be on the App Kit's `main` branch. The release workflow refuses to sign from any other commit, and the catalog lists only releases signed at a commit on `main`. Move the pin only after reviewing what changed in [`release-gallery-app.yml`](../../.github/workflows/release-gallery-app.yml) and the tools it runs.

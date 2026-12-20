@@ -27,7 +27,7 @@ app repository ── tag v1.4.0 ──► App Kit release workflow: build, scan
 
 ## Setting up a repository
 
-1. **Start from the template.** Copy the contents of [`templates/gallery-app/repository/`](../templates/gallery-app/README.md) into the app's repository. It holds the release workflow's caller, a README in the sections the catalog expects, a `CLAUDE.md`, a `reviews/` folder, Dependabot settings and a Scorecard workflow. Keep the repository's own licence.
+1. **Start from the template.** Copy the contents of [`templates/gallery-app/repository/`](../templates/gallery-app/README.md) into the app's repository. It holds the release workflow's caller, a README in the sections the catalog expects, a `CLAUDE.md`, a `reviews/` folder, Dependabot settings and a Scorecard workflow. Keep the repository's own licence: a release needs an open-source licence file at the top of the repository (see [the scans](#the-scans)).
 2. **Build with relative paths.** The gallery serves the app from a folder of its own, so links between the build's files must be relative. In Vite, set `base: "./"`. The build goes to `dist/` unless `release.yml` says otherwise. It can't contain symbolic links, or any file or folder whose name starts with `.git` (such as `.gitignore` or `.github/`): git would act on those on the `gh-pages` branch, and Pages leaves `.git` and `.github` folders out.
 3. **Write `cirro-app.json`** in the build's root (in Vite, `public/cirro-app.json`). Besides what the gallery reads (`entry`, `protocol`, `network`, `cirroApi`), a release needs:
 
@@ -42,24 +42,24 @@ app repository ── tag v1.4.0 ──► App Kit release workflow: build, scan
    `entry` and `icon` are plain relative paths, such as `index.html`, with no leading `/` or `./`. The release workflow writes `files` and `release`; the app's own manifest never has them. To check a build before tagging: `node tools/check_gallery_app.mjs dist`, from a checkout of the App Kit.
 4. **Turn on the settings** in the next section.
 
-The repository must be public. Signing and code scanning are free only for public repositories, and the gallery runs in the browser, with no way to hold a GitHub token.
+The repository can be any public GitHub repository. It must be public: signing is free only for public repositories, and the gallery runs in the browser, with no way to hold a GitHub token.
 
 ## Settings to turn on
 
-A repository owner turns these on once. The release workflow can't, and the listing rule checks several of them.
+A repository owner turns these on once; the release workflow can't. The listing rule doesn't read the repository's own alerts: the release's scans decide it. CodeQL, secret scanning and Dependabot find problems between releases, before the next release's scans would stop it.
 
 | Setting | Where | Why |
 | --- | --- | --- |
 | **Pages source: GitHub Actions** | Settings → Pages → Build and deployment → Source | The release workflow deploys the site itself |
 | **`github-pages` environment: deploy from tags `v*` only** | Settings → Environments → `github-pages` → Deployment branches and tags → Selected, add the tag rule `v*` | Only a release can change the site. An app whose own site deploys from `main` adds a rule for `main` as well |
-| **CodeQL default setup** | Settings → Advanced Security (Code security on some accounts) → Code scanning → CodeQL analysis → Set up → Default | Listing rule. Use the default setup, not a workflow of your own: the catalog checks for it |
-| **Secret scanning, with push protection** | Settings → Advanced Security → Secret Protection | Listing rule |
-| **Dependabot alerts and security updates** | Settings → Advanced Security → Dependabot | Shown on the catalog's app page. Version updates come from the template's `.github/dependabot.yml` |
+| **CodeQL default setup** | Settings → Advanced Security (Code security on some accounts) → Code scanning → CodeQL analysis → Set up → Default | Recommended. Alerts on the default branch between releases |
+| **Secret scanning, with push protection** | Settings → Advanced Security → Secret Protection | Recommended. Push protection stops most secrets before they are committed |
+| **Dependabot alerts and security updates** | Settings → Advanced Security → Dependabot | Recommended. Pull requests for vulnerable dependencies, which would otherwise fail the next release's dependency scan. Version updates come from the template's `.github/dependabot.yml` |
 | **Ruleset for `gh-pages`: restrict deletions, block force pushes** | Settings → Rules → Rulesets → New branch ruleset, target `gh-pages` | Published releases can't be erased by rewriting the branch. Ordinary pushes, which the release workflow makes, still work |
 | **Ruleset for tags `v*`: restrict updates and deletions** | Settings → Rules → Rulesets → New tag ruleset, target `v*` | A released tag can't be moved to other code. Add "Restrict creations", with a bypass for the people who release, to limit who can release |
 | **Workflow permissions: read** | Settings → Actions → General → Workflow permissions | The default token is read-only; `release.yml` asks for what the release needs |
 
-**OpenSSF Scorecard** runs from the template's `.github/workflows/scorecard.yml`, as a report only. Its results go to the public Scorecard API, where the catalog shows them. They aren't uploaded to code scanning, so they never open code-scanning alerts, which decide listing.
+**OpenSSF Scorecard** runs from the template's `.github/workflows/scorecard.yml`, as a report only. Its results go to the public Scorecard API, where the catalog shows them. They aren't uploaded to code scanning, and they don't decide listing.
 
 **Limit who can write.** Anyone who can push a `v*` tag, or change the `gh-pages` branch, controls what the app does for every user who opens it. Limit write access and require review on the default branch.
 
@@ -75,7 +75,7 @@ git push origin v1.4.0
 The app's `release.yml` calls the App Kit's [`release-gallery-app.yml`](../.github/workflows/release-gallery-app.yml) at its pinned commit, which must be on the App Kit's `main` branch. The workflow runs three jobs:
 
 1. **Build**, with a read-only token: `npm ci` and the build command, then early runs of the checks below, so a failing release stops quickly. These early checks are advisory: the app's own code runs in this job and could change them.
-2. **Publish**, which runs only App Kit code. It refuses to sign from an App Kit commit that isn't on `main`. It then makes the checks that decide the release: [`tools/scan.py`](../tools/scan.py) on the repository and on the build (stops on any HIGH finding), and [`tools/check_gallery_app.mjs`](../tools/check_gallery_app.mjs) on the build (stops on a `cirro-app.json` the gallery would refuse or the catalog couldn't list). It adds the build to the `gh-pages` branch as `releases/<tag>/` with [`tools/publish_release.mjs`](../tools/publish_release.mjs) and commits it. It checks a fresh checkout of that commit against every release's file list, signs the release's `cirro-app.json` with [`actions/attest`](https://github.com/actions/attest) (SLSA build provenance, one subject), and pushes the branch. The repository's write token is used only to fetch and push `gh-pages`, never kept on disk. The release's fingerprint is in the run's summary.
+2. **Publish**, which runs only App Kit code. It refuses to sign from an App Kit commit that isn't on `main`. It then makes the checks that decide the release: [`tools/scan.py`](../tools/scan.py) on the repository and on the build (stops on any HIGH finding), and [`tools/check_gallery_app.mjs`](../tools/check_gallery_app.mjs) on the build (stops on a `cirro-app.json` the gallery would refuse or the catalog couldn't list). It runs [the scans](#the-scans) with [`tools/scan_release.mjs`](../tools/scan_release.mjs) and writes the bill of materials; a failed scan stops the release before anything is signed. It adds the build to the `gh-pages` branch as `releases/<tag>/` with [`tools/publish_release.mjs`](../tools/publish_release.mjs), with the scan results in its `cirro-app.json` and the bill of materials beside it, and commits it. It checks a fresh checkout of that commit against every release's file list, signs the release's `cirro-app.json` with [`actions/attest`](https://github.com/actions/attest) (SLSA build provenance, one subject), and pushes the branch. The repository's write token is used only to fetch and push `gh-pages`, never kept on disk. The release's fingerprint is in the run's summary.
 3. **Deploy**: checks the whole `gh-pages` site (below), then deploys it to GitHub Pages.
 
 A tag that is already published is refused, and the run fails. To change a release, push a new tag. A tag that isn't `v<semver>` is refused before anything is built.
@@ -112,31 +112,76 @@ Otherwise the site's deploy would erase the gallery releases, or a release's dep
 
 Releases published another way, including with an earlier App Kit template that ran in the app's own workflow, aren't signed by the release workflow. The deploy job stops on them. Before the first release with this workflow, start a fresh `gh-pages` branch, holding only the app's own site if it has one, and release again under new tags. Pointers pinned to an old release stop working once it is gone, so update them to the new release.
 
+## The scans
+
+The publish job runs these before it signs, on the build and on the repository at the tag. Each tool runs in a container image pinned by digest (CodeQL from a bundle pinned by SHA-256), with the files mounted read-only, and none runs anything from the app's repository: no npm scripts, no build. The pins are at the top of [`tools/scan_release.mjs`](../tools/scan_release.mjs).
+
+| Scan | Tool | On | Fails the release when |
+| --- | --- | --- | --- |
+| `malware` | ClamAV 1.5.5, its database updated at the start | the build | anything is found, or the database can't be updated |
+| `dependencies` | OSV-Scanner 2.8.0 | `package-lock.json` | a package the build ships has a high or critical advisory (CVSS 7.0 or more, or rated high or critical by an advisory with no score), or is reported malicious |
+| `secrets` | Gitleaks 8.30.1, its default rules | the repository | anything is found |
+| `code` | CodeQL 2.27.7, the `javascript-code-scanning` suite, no build | the repository | an alert has a security severity of 7.0 or more (high or critical) |
+| `licence` | the App Kit's licence check | the repository's top folder | no licence file matches an open-source licence |
+
+- **Shipped and dev dependencies.** OSV-Scanner reads which packages `package-lock.json` marks as dev dependencies (those reached only from `devDependencies`). Their advisories are counted in the results but don't fail the release; every other package counts as shipped. A bundler can still copy a dev dependency into the build, so list what the app imports at run time under `dependencies`.
+- **The app's own settings for the tools are ignored**: `osv-scanner.toml`, `.gitleaks.toml`, `.gitleaksignore`, `gitleaks:allow` comments, and CodeQL's suppression comments. A false positive has to be changed in the code.
+- **The licence file** is a file named `LICENSE`, `LICENCE`, `COPYING` or `UNLICENSE`, with any extension, at the top of the repository. It passes when its words are at least 90% the same as one of these licences' texts, and closer to it than to the source-available licences BUSL, Elastic and SSPL: 0BSD, AGPL-3.0, Apache-2.0, BSD-2-Clause, BSD-3-Clause, BSL-1.0, EPL-2.0, GPL-2.0, GPL-3.0, ISC, LGPL-2.1, LGPL-3.0, MIT, MPL-2.0, Unlicense or Zlib. The file holds the licence alone: one that adds other licences, such as notices for bundled code, doesn't match. The texts are in [`tools/licences/`](../tools/licences/README.md).
+- **The bill of materials** is written by Syft 1.58.0 from `package-lock.json`, as SPDX 2.3 JSON listing the shipped packages, and published in the release as `sbom.spdx.json`. Its SHA-256 is in `files`, so the signature covers it. The catalog checks it against OSV again at every build, since new advisories appear every day.
+
+The results go in the release's `cirro-app.json` as `release.scans`, which the signature covers. A failed scan stops the release, so a published release's scans have all passed. For example:
+
+```json
+"release": {
+  "tag": "v1.4.0", "published": "2026-12-20T09:00:00.000Z", "commit": "<sha>", "repository": "<owner>/<repository>",
+  "scans": {
+    "malware": { "tool": "ClamAV", "version": "1.5.5", "image": "docker.io/clamav/clamav@sha256:…", "database": 28217, "passed": true, "files": 12, "found": 0 },
+    "dependencies": { "tool": "OSV-Scanner", "version": "2.8.0", "image": "ghcr.io/google/osv-scanner@sha256:…", "passed": true, "lockfile": "package-lock.json",
+      "packages": { "shipped": 46, "dev": 68 },
+      "advisories": { "shipped": { "critical": 0, "high": 0, "lower": 0, "unknown": 0 }, "dev": { "critical": 0, "high": 1, "lower": 2, "unknown": 0 } } },
+    "secrets": { "tool": "Gitleaks", "version": "8.30.1", "image": "ghcr.io/gitleaks/gitleaks@sha256:…", "passed": true, "found": 0 },
+    "code": { "tool": "CodeQL", "version": "2.27.7", "bundle": "https://github.com/github/codeql-action/releases/download/…", "sha256": "…", "suite": "javascript-code-scanning",
+      "passed": true, "alerts": { "critical": 0, "high": 0, "lower": 1 }, "other": 0 },
+    "licence": { "tool": "App Kit licence check", "version": "<App Kit commit>", "passed": true, "licence": "MIT", "file": "LICENSE", "similarity": 1 }
+  },
+  "bom": "sbom.spdx.json"
+}
+```
+
+To run the scans before tagging, from a checkout of the App Kit, with Docker: point `--source` at a clean clone of the app's repository, without `node_modules` or the build, and `--build` at the build.
+
+```bash
+node tools/scan_release.mjs --source ../my-app --build ../my-app-build --out scan-results \
+  --name <owner>/<repository> --version v1.4.0 --kit-commit local
+```
+
 ## The listing rule
 
 The public app catalog lists a release only when all of these hold:
 
-1. The repository is public in the CirroBio organization.
+1. The repository is public on GitHub.
 2. The release's `cirro-app.json` on the site has a valid attestation: from the app's own repository, signed by `CirroBio/Cirro-app-kit/.github/workflows/release-gallery-app.yml` at a commit on the App Kit's `main` branch, with source ref `refs/tags/v<x.y.z>`, built on a GitHub-hosted runner.
 3. Every file that `cirro-app.json` lists is served with its SHA-256.
-4. CodeQL default setup is on, and its last analysis of the default branch is under 30 days old. Scheduled scans stop after six months without activity, so a quiet repository needs a push now and then.
-5. There are no open code-scanning alerts of high or critical security severity.
-6. Secret scanning is on, with no open alerts.
-7. `cirro-app.json` has `name`, `description` and `icon`.
+4. Its `release.scans` shows that every scan above ran and passed.
+5. Its bill of materials has no high or critical advisory in OSV, checked again at each catalog build.
+6. `cirro-app.json` has `name`, `description` and `icon`.
+7. The catalog hasn't blocked the app.
 
-The catalog lists the newest release that passes, and pins it by tag and fingerprint: the gallery opens exactly that release.
-- Items 2, 3 and 7 belong to one release. If a newer release fails them, the one before it stays listed, and the app's page says why.
-- Items 1, 4, 5 and 6 belong to the repository as it is now. If any fails, the app comes off the list until it passes again. So does a listed release whose served files no longer match.
+The catalog lists the newest release that passes, and pins it by tag and fingerprint: the gallery opens exactly that release. Nothing is listed with a warning.
+- Items 2, 3, 4 and 6 belong to one release. If a newer release fails them, the one before it stays listed, and the app's page says why.
+- Items 1, 5 and 7 can change after listing. If any fails, the app comes off the list until a release passes. So does a listed release whose served files no longer match.
 
- OpenSSF Scorecard and Dependabot results are shown on the app's page and don't decide listing.
+OpenSSF Scorecard is shown on the app's page and doesn't decide listing.
+
+**What the scans can't do.** They find known malware, known vulnerable dependencies, committed secrets and some unsafe code patterns. An app written to misuse the data it is given looks like ordinary code and passes them. The signature proves where a release came from and that it hasn't changed, not that it is harmless. What protects users is the gallery: an app reaches only the data and network hosts the user approved, and every new release asks again.
 
 ## Verifying a release
 
 Anyone can check a release the way the catalog does. Download its `cirro-app.json` (for an app with `site-folder: gallery`, the path starts `gallery/releases/`), verify the signature, and read the App Kit commit that signed it:
 
 ```bash
-curl -sO https://cirrobio.github.io/<repository>/releases/v1.4.0/cirro-app.json
-gh attestation verify cirro-app.json --repo CirroBio/<repository> \
+curl -sO https://<owner>.github.io/<repository>/releases/v1.4.0/cirro-app.json
+gh attestation verify cirro-app.json --repo <owner>/<repository> \
   --signer-workflow CirroBio/Cirro-app-kit/.github/workflows/release-gallery-app.yml \
   --source-ref refs/tags/v1.4.0 \
   --deny-self-hosted-runners \
@@ -149,7 +194,12 @@ gh attestation verify cirro-app.json --repo CirroBio/<repository> \
 gh api repos/CirroBio/Cirro-app-kit/compare/<commit>...main --jq .status
 ```
 
-Then check each file it lists: its `files` maps each path in the release to its SHA-256. `node tools/publish_release.mjs verify --site <folder>` does this for a copy of the whole site.
+Then check each file it lists: its `files` maps each path in the release to its SHA-256. `node tools/publish_release.mjs verify --site <folder>` does this for a copy of the whole site. Its `release.scans` holds the scan results, and `release.bom` names the bill of materials, which OSV-Scanner can check for advisories published since:
+
+```bash
+curl -sO https://<owner>.github.io/<repository>/releases/v1.4.0/sbom.spdx.json
+osv-scanner scan source --lockfile sbom.spdx.json
+```
 
 ## Adding the app to a gallery
 
@@ -189,7 +239,8 @@ Format 1, written by `tools/publish_release.mjs` and read by the gallery and the
 | --- | --- |
 | `.nojekyll` | Tells GitHub Pages to serve every file as it is |
 | `versions.json` | `{ "format": 1, "releases": [ { "tag", "path", "published", "commit", "repository" } ] }`, newest first |
-| `releases/<tag>/cirro-app.json` | The build's own `cirro-app.json`, plus `files` (path → SHA-256 of every other file) and `release` (`tag`, `published`, `commit`, `repository`) |
+| `releases/<tag>/cirro-app.json` | The build's own `cirro-app.json`, plus `files` (path → SHA-256 of every other file) and `release` (`tag`, `published`, `commit`, `repository`, `scans`, `bom`) |
+| `releases/<tag>/sbom.spdx.json` | The release's bill of materials, listed in `files`. A build can't have a file of this name |
 | `releases/<tag>/…` | The build, unchanged |
 
 Another static host works too, as long as it serves this layout over `https` and sends `Access-Control-Allow-Origin: *`, as GitHub Pages does. Releases there aren't signed by the release workflow, so the catalog doesn't list them.

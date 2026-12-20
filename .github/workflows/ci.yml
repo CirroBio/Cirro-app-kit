@@ -39,7 +39,7 @@ jobs:
         with:
           node-version: 22
       - name: Test the release tools
-        run: node --test tools/publish_release.test.mjs tools/check_gallery_app.test.mjs
+        run: node --test tools/publish_release.test.mjs tools/check_gallery_app.test.mjs tools/scan_release.test.mjs tools/release_workflow.test.mjs
 
   docs:
     runs-on: ubuntu-latest

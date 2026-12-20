@@ -36,5 +36,5 @@ Releases are made by pushing a tag `v<semver>`, such as `v1.2.0`. Each is publis
 
 ## Licence
 
-<!-- Keep the repository's existing licence: say which it is here, and keep its LICENSE file. -->
+<!-- Keep the repository's existing licence: say which it is here, and keep its LICENSE file. A release needs an open-source licence there; the release workflow's licence scan fails without one. -->
 This app is released under the licence in the `LICENSE` file.

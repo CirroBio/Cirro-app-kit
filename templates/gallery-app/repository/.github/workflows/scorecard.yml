@@ -1,8 +1,8 @@
 name: scorecard
 
 # OpenSSF Scorecard, as a report only: the results go to the public Scorecard API, where the app
-# catalog shows them, and to this run's artifacts. They are not uploaded to code scanning, so they
-# never open code-scanning alerts, which decide whether the app is listed.
+# catalog shows them, and to this run's artifacts. They are not uploaded to code scanning, and
+# they don't decide whether the app is listed.
 on:
   push:
     branches: [main]
