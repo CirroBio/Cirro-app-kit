@@ -80,3 +80,37 @@ test("no job restores a cache", () => {
     assert.doesNotMatch(lines, /actions\/cache|^\s*cache(-dependency-path)?:/m, job);
   }
 });
+
+// The calling workflow can upload another artifact named gallery-build from a job of its own, so
+// publish downloads the build job's upload by id and checks its files against the build job's
+// digest of build-out, made the same way.
+test("publish downloads the build job's artifact by id and checks it against the build job's digest", () => {
+  const build = jobLines("build").filter((line) => !/^\s*#/.test(line)).join("\n");
+  const publish = jobLines("publish").filter((line) => !/^\s*#/.test(line)).join("\n");
+  assert.match(build, /outputs:\n\s+artifact-id: \$\{\{ steps\.upload\.outputs\.artifact-id \}\}\n\s+build-digest: \$\{\{ steps\.digest\.outputs\.digest \}\}/);
+  assert.match(build, /uses: actions\/upload-artifact@\S+ # v[\d.]+\n\s+id: upload\n/);
+  const digest = (text, dir) => text.match(new RegExp(`digest=\\$\\(cd ${dir} && (.*)\\)\\n`))?.[1];
+  assert.equal(digest(build, "build-out"), "find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | cut -d' ' -f1");
+  assert.equal(digest(publish, "build"), digest(build, "build-out"));
+  assert.ok(build.indexOf("id: digest") > build.indexOf("find build-out ! -type f ! -type d"), "digest after the special-file check");
+  assert.match(publish, /uses: actions\/download-artifact@\S+ # v[\d.]+\n\s+with:\n\s+artifact-ids: \$\{\{ needs\.build\.outputs\.artifact-id \}\}\n\s+merge-multiple: true\n\s+path: build\n/);
+  assert.doesNotMatch(publish, /name: gallery-build/);
+  assert.match(publish, /BUILD_DIGEST: \$\{\{ needs\.build\.outputs\.build-digest \}\}/);
+  assert.match(publish, /if \[\[ -z "\$BUILD_DIGEST" \|\| "\$digest" != "\$BUILD_DIGEST" \]\]; then\n[^\n]*\n\s*exit 1/);
+  assert.ok(publish.indexOf('"$digest" != "$BUILD_DIGEST"') < publish.indexOf("scan_release.mjs --source"), "checked before the scans");
+});
+
+test("the build job checks the lockfile before npm ci reads it", () => {
+  const build = jobLines("build").filter((line) => !/^\s*#/.test(line)).join("\n");
+  const check = build.indexOf("node kit/tools/scan_release.mjs lockfile --source build-src");
+  assert.notEqual(check, -1);
+  assert.ok(check < build.indexOf("npm ci "));
+});
+
+// publish_release.mjs writes into the gh-pages checkout, so a link there could redirect a write.
+test("publish refuses links on gh-pages before writing to it", () => {
+  const publish = jobLines("publish").filter((line) => !/^\s*#/.test(line)).join("\n");
+  const check = publish.indexOf("odd=$(find site -path site/.git -prune -o ! -type f ! -type d -print)");
+  assert.notEqual(check, -1);
+  assert.ok(check > publish.indexOf("git worktree add ../site") && check < publish.indexOf("publish_release.mjs publish"));
+});

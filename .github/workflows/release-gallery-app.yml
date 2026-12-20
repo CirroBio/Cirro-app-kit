@@ -58,6 +58,11 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+    # The calling workflow can upload an artifact of the same name from another job, so publish
+    # downloads this upload by its id, and checks the files against this digest of build-out.
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      build-digest: ${{ steps.digest.outputs.digest }}
     env:
       # Read from the environment, never written into a script, so a crafted tag can't run commands.
       TAG: ${{ github.ref_name }}
@@ -118,6 +123,16 @@ jobs:
             exit 1
           fi
 
+      # The publish job checks the lockfile again; checking it here, before npm ci reads it, means a
+      # lockfile naming anything but the registry's packages never reaches the runner. Its output
+      # names the lockfile's packages, so workflow commands are off while it runs.
+      - name: Check the lockfile
+        run: |
+          token=$(openssl rand -hex 16)
+          echo "::stop-commands::$token"
+          trap 'echo "::$token::"' EXIT
+          node kit/tools/scan_release.mjs lockfile --source build-src
+
       # Install scripts are off, so installing runs no code from the packages. Every package comes
       # from the address the lockfile gives, which the publish job checks is the registry's, with
       # the registry's integrity, and no configuration from the repository is read.
@@ -150,6 +165,13 @@ jobs:
             exit 1
           fi
 
+      # Over the sorted paths and contents of every file, computed the same way in the publish job.
+      - name: Digest the build
+        id: digest
+        run: |
+          digest=$(cd build-out && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | cut -d' ' -f1)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
       # Early runs of the checks the publish job makes, so a failing release stops here.
       - name: Scan
         run: |
@@ -160,6 +182,7 @@ jobs:
         run: node kit/tools/check_gallery_app.mjs build-out
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: upload
         with:
           name: gallery-build
           path: build-out
@@ -206,10 +229,28 @@ jobs:
           path: kit
           persist-credentials: false
 
+      # By id: an artifact of the same name uploaded again by another job of the calling workflow
+      # has a new id, so it isn't found. The digest check then ties the files to the build job's.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: gallery-build
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          merge-multiple: true
           path: build
+
+      - name: Check the build is the build job's
+        env:
+          BUILD_DIGEST: ${{ needs.build.outputs.build-digest }}
+        run: |
+          digest=$(cd build && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | cut -d' ' -f1)
+          if [[ -z "$BUILD_DIGEST" || "$digest" != "$BUILD_DIGEST" ]]; then
+            echo "The downloaded build isn't the one the build job made."
+            exit 1
+          fi
+          odd=$(find build ! -type f ! -type d)
+          if [[ -n "$odd" ]]; then
+            echo "The downloaded build has symbolic links or special files."
+            exit 1
+          fi
 
       # The app's repository: its files are scanned and its gh-pages branch is updated, but none of
       # its code runs here. Its write credential isn't kept on disk; only the steps that fetch and
@@ -258,6 +299,17 @@ jobs:
             git worktree add ../site FETCH_HEAD
           else
             git worktree add --orphan -b gh-pages ../site
+          fi
+
+      # publish_release.mjs writes versions.json and releases/ on gh-pages, so a symbolic link there
+      # could send its writes elsewhere on the runner.
+      - name: Refuse symbolic links on gh-pages
+        run: |
+          odd=$(find site -path site/.git -prune -o ! -type f ! -type d -print)
+          if [[ -n "$odd" ]]; then
+            echo "gh-pages holds symbolic links or special files:"
+            echo "$odd"
+            exit 1
           fi
 
       - name: Add the release

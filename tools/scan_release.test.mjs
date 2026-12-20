@@ -132,7 +132,7 @@ test("accepts a lockfile whose packages are the registry's", async () => {
     "node_modules/@vitejs/plugin-react": { ...fromRegistry("@vitejs/plugin-react", "6.1.2"), dev: true },
     "node_modules/b/node_modules/react": fromRegistry("react", "19.3.1"),
     "node_modules/old": fromRegistry("old", "0.1.0", "sha1-X5lRxfJ8lF0MB8T5NNPXJAMyK6g="),
-    "node_modules/alias": { ...fromRegistry("real", "2.0.0"), name: "real" },
+    "node_modules/JSONStream": { ...fromRegistry("JSONStream", "1.3.5"), name: "JSONStream" },
   }) });
   const lookups = [];
   const result = await checkLockfile(dir, async (name, version) => {
@@ -141,7 +141,7 @@ test("accepts a lockfile whose packages are the registry's", async () => {
   });
   assert.deepEqual(result.problems, []);
   assert.equal(result.packages, 4);
-  assert.deepEqual(lookups.sort(), ["@vitejs/plugin-react@6.1.2", "old@0.1.0", "react@19.3.1", "real@2.0.0"]);
+  assert.deepEqual(lookups.sort(), ["@vitejs/plugin-react@6.1.2", "JSONStream@1.3.5", "old@0.1.0", "react@19.3.1"]);
 });
 
 test("refuses other lockfiles, and packages from anywhere but the registry or with another integrity", async () => {
@@ -177,9 +177,30 @@ test("refuses a lockfile key that isn't a path under node_modules", async () => 
   const entry = fromRegistry("is-number", "7.0.0", "sha512-is-number");
   const dir = repository({ "package-lock.json": lockfile({ "lib/node_modules/upload": entry, lib: entry, "node_modules/../x": entry, "node_modules/@scope/ok": fromRegistry("@scope/ok", "1.0.0", "sha512-@scope/ok") }) });
   assert.deepEqual((await checkLockfile(dir, registry)).problems, [
-    "lib/node_modules/upload: not a path under node_modules, which is the only place npm ci may install a package from the registry.",
-    "lib: not a path under node_modules, which is the only place npm ci may install a package from the registry.",
-    "node_modules/../x: not a path under node_modules, which is the only place npm ci may install a package from the registry.",
+    "lib/node_modules/upload: not a node_modules/<package name> path, with a name by npm's rules, which is the only kind npm ci installs from the registry.",
+    "lib: not a node_modules/<package name> path, with a name by npm's rules, which is the only kind npm ci installs from the registry.",
+    "node_modules/../x: not a node_modules/<package name> path, with a name by npm's rules, which is the only kind npm ci installs from the registry.",
+  ]);
+});
+
+// The registry decodes "lod%61sh" to "lodash", and npm installs that, while OSV-Scanner and the
+// bill of materials would record "lod%61sh", which has no advisories.
+test("refuses a name that isn't npm's, a name other than its path's, and an odd version", async () => {
+  const dir = repository({ "package-lock.json": lockfile({
+    "node_modules/lod%61sh": fromRegistry("lod%61sh", "4.17.20"),
+    "node_modules/lodash": { ...fromRegistry("lod%61sh", "4.17.20"), name: "lod%61sh" },
+    "node_modules/alias": { ...fromRegistry("real", "2.0.0"), name: "real" },
+    "node_modules/.": fromRegistry(".", "1.0.0"),
+    "node_modules/a/node_modules/..": fromRegistry("..", "1.0.0"),
+    "node_modules/v": fromRegistry("v", "1.0.0%2e1"),
+  }) });
+  assert.deepEqual((await checkLockfile(dir, registry)).problems, [
+    "node_modules/.: not a node_modules/<package name> path, with a name by npm's rules, which is the only kind npm ci installs from the registry.",
+    "node_modules/a/node_modules/..: not a node_modules/<package name> path, with a name by npm's rules, which is the only kind npm ci installs from the registry.",
+    "node_modules/alias: named real, not alias as its path says; aliases aren't accepted.",
+    "node_modules/lod%61sh: not a node_modules/<package name> path, with a name by npm's rules, which is the only kind npm ci installs from the registry.",
+    "node_modules/lodash: named lod%61sh, not lodash as its path says; aliases aren't accepted.",
+    "node_modules/v: its version isn't a plain semantic version.",
   ]);
 });
 

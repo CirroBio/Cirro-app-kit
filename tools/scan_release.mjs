@@ -5,6 +5,7 @@
 //
 //   node scan_release.mjs --source <the repository at the tag> --build <build folder> \
 //        --out <folder> --name <owner/repo> --version <tag> --kit-commit <App Kit sha>
+//   node scan_release.mjs lockfile --source <repository>    (the lockfile check alone)
 //
 // Writes <out>/scans.json and <out>/sbom.spdx.json, prints a summary, and exits 1 if any scan fails.
 //
@@ -289,14 +290,22 @@ export function readClamav(text) {
 // The registry's manifest of a package version: its dist (integrity, or for an old package only
 // its sha1 as hex) and its bundleDependencies.
 async function registryManifest(name, version) {
-  const response = await fetch(`${REGISTRY}${name.replace("/", "%2f")}/${encodeURIComponent(version)}`);
+  if (!PACKAGE_NAME.test(name) || !VERSION.test(version)) throw new Error(`not a package name and version: ${name}@${version}`);
+  const response = await fetch(`${REGISTRY}${name.replace("/", "%2f")}/${version}`);
   if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
   return response.json();
 }
 
+// A package name by npm's rules (upper case allowed, as old packages have it). Nothing in it needs
+// encoding in a registry URL, so a name like "lod%61sh", which the registry decodes to "lodash"
+// while OSV-Scanner looks up the name as written, can't pass.
+const NAME = String.raw`(?:@[a-zA-Z0-9~-][a-zA-Z0-9._~-]*\/)?[a-zA-Z0-9~-][a-zA-Z0-9._~-]*`;
+const PACKAGE_NAME = new RegExp(`^${NAME}$`);
+const VERSION = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/;
 // A lockfile key npm ci installs from the registry: node_modules/<name>, nested any depth. npm
-// installs a key as a path and follows links in it, so any other key could write elsewhere.
-const LOCKFILE_KEY = /^node_modules\/(@[^/]+\/)?[^/]+(\/node_modules\/(@[^/]+\/)?[^/]+)*$/;
+// installs a key as a path and follows links in it, so any other key could write elsewhere; a
+// name can't be "." or "..".
+const LOCKFILE_KEY = new RegExp(`^node_modules/${NAME}(/node_modules/${NAME})*$`);
 // The lockfile path of the package an installed package sits inside: "node_modules/a" for
 // "node_modules/a/node_modules/b", and "" (the app itself) for "node_modules/a".
 const parentPath = (path) => path.slice(0, Math.max(0, path.lastIndexOf("/node_modules/")));
@@ -321,7 +330,7 @@ export async function checkLockfile(source, lookup = registryManifest) {
   const bundled = [];
   for (const [path, entry] of Object.entries(lock.packages)) {
     if (path === "") continue;
-    if (!LOCKFILE_KEY.test(path)) { problems.push(`${path}: not a path under node_modules, which is the only place npm ci may install a package from the registry.`); continue; }
+    if (!LOCKFILE_KEY.test(path)) { problems.push(`${path}: not a node_modules/<package name> path, with a name by npm's rules, which is the only kind npm ci installs from the registry.`); continue; }
     if (entry.link) { problems.push(`${path}: a link to a folder (a workspace or file: dependency), not a package from the registry.`); continue; }
     if (entry.inBundle) {
       if (entry.resolved !== undefined || entry.integrity !== undefined) { problems.push(`${path}: bundled in another package, but has its own resolved or integrity, so npm would download it.`); continue; }
@@ -330,7 +339,11 @@ export async function checkLockfile(source, lookup = registryManifest) {
       bundled.push({ path, bundler: parentPath(top), name: installedName(top) });
       continue;
     }
-    const name = entry.name ?? installedName(path);
+    // The name OSV-Scanner and the bill of materials record must be the one npm installs, so an
+    // alias (a "name" other than the key's) isn't accepted.
+    const name = installedName(path);
+    if (entry.name !== undefined && entry.name !== name) { problems.push(`${path}: named ${entry.name}, not ${name} as its path says; aliases aren't accepted.`); continue; }
+    if (typeof entry.version !== "string" || !VERSION.test(entry.version)) { problems.push(`${path}: its version isn't a plain semantic version.`); continue; }
     const expected = `${REGISTRY}${name}/-/${name.split("/").pop()}-${entry.version}.tgz`;
     if (entry.resolved !== expected) { problems.push(`${path}: resolved from ${entry.resolved ?? "nowhere"}, not ${expected}.`); continue; }
     if (typeof entry.integrity !== "string" || /\s/.test(entry.integrity)) { problems.push(`${path}: its integrity must be one hash.`); continue; }
@@ -608,7 +621,16 @@ function parseArgs(argv) {
 
 async function main() {
   try {
-    const results = await scanRelease(parseArgs(process.argv.slice(2)));
+    const argv = process.argv.slice(2);
+    if (argv[0] === "lockfile") {
+      const { source } = parseArgs(argv.slice(1));
+      if (!source) throw new Refusal("Usage: scan_release.mjs lockfile --source <repository>");
+      const { problems, packages } = await checkLockfile(source);
+      for (const p of problems) console.log(`- ${p.replace(/[\u0000-\u001f\u007f]/g, "?")}`);
+      console.log(problems.length ? `${LOCKFILE}: ${problems.length} problems.` : `${LOCKFILE}: ${packages} packages, all from the registry.`);
+      process.exit(problems.length ? 1 : 0);
+    }
+    const results = await scanRelease(parseArgs(argv));
     console.log("| Scan | Tool | Result |\n| --- | --- | --- |");
     for (const [key, r] of Object.entries(results)) console.log(`| ${key} | ${r.scan.tool} ${r.scan.version} | ${r.scan.passed ? "passed" : "failed"} |`);
     const failed = Object.entries(results).filter(([, r]) => !r.scan.passed);
