@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { TOOLS } from "./scan_release.mjs";
 
 const workflow = readFileSync(new URL("../.github/workflows/release-gallery-app.yml", import.meta.url), "utf8").split("\n");
 
@@ -40,4 +41,14 @@ test("only the publish job can sign", () => {
   assert.equal(permissions("publish")["id-token"], "write");
   assert.equal(permissions("publish").attestations, "write");
   assert.equal(workflow.some((line) => /^permissions:/.test(line)), false, "a workflow-level permissions key");
+});
+
+// The publish job scans the repository and the packages its lockfile names; the build can only be
+// made from those when installing runs no package's scripts and the build has no network.
+test("the build job installs without scripts and builds with no network", () => {
+  const build = jobLines("build").join("\n").replace(/\\\n\s*/g, "");
+  assert.match(build, /npm ci --ignore-scripts /);
+  assert.doesNotMatch(build.replace(/npm ci --ignore-scripts /, ""), /npm (ci|install|i) /);
+  assert.match(build, /docker run --rm --network none [^\n]*"\$BUILD_IMAGE" bash -c "\$BUILD_COMMAND"/);
+  assert.equal(build.match(/BUILD_IMAGE: (\S+)/)[1], TOOLS.codeql.image);
 });

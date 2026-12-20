@@ -8,16 +8,19 @@
 //
 // Writes <out>/scans.json and <out>/sbom.spdx.json, prints a summary, and exits 1 if any scan fails.
 //
-//   malware        ClamAV on the build, with a database updated at the start
-//   dependencies   OSV-Scanner on package-lock.json: fails on a high or critical advisory, or a
-//                  malicious-package report, for a package the build ships (not a dev dependency)
-//   secrets        Gitleaks on the source
+//   malware        ClamAV on the build, with a database updated just before
+//   dependencies   package-lock.json: every package must come from the public npm registry with
+//                  the registry's integrity, and OSV-Scanner fails on a high or critical advisory,
+//                  or a malicious-package report, for any package in it, dev dependencies too
+//   secrets        Gitleaks on the source and on the build
 //   code           CodeQL on the source (javascript-typescript, no build): fails on a high or
-//                  critical security alert
-//   license        the source's licence file must match an open-source licence's text
+//                  critical security alert, and when a code file wasn't analysed
+//   license        every licence file at the top of the source must be an open-source licence's
+//                  text, word for word apart from copyright lines
 //
 // Each tool runs in a container image pinned by digest (CodeQL from a bundle pinned by sha256),
-// with the source and build mounted read-only. None of them runs anything from the app: no npm
+// with the source and build mounted read-only, and with no network apart from ClamAV's update and
+// OSV-Scanner's queries. None of them runs anything from the app: no npm
 // scripts, no build. The app's own settings for the tools are ignored: osv-scanner.toml,
 // .gitleaks.toml, .gitleaksignore, gitleaks:allow comments, and CodeQL's suppression comments.
 //
@@ -25,7 +28,7 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -46,86 +49,231 @@ export const TOOLS = {
     suite: "codeql/javascript-queries:codeql-suites/javascript-code-scanning.qls",
   },
 };
+const CODEQL_QUERIES = "/codeql/qlpacks/codeql/javascript-queries/";
 
-// The licences accepted as open source, by the SPDX file each is matched against, and texts that
-// are close copies of one but aren't open source, so a near-copy matches them instead.
+// The licences accepted as open source, each matched against its SPDX template.
 const OPEN_SOURCE = ["0BSD", "AGPL-3.0-only", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "EPL-2.0", "GPL-2.0-only", "GPL-3.0-only", "ISC", "LGPL-2.1-only", "LGPL-3.0-only", "MIT", "MPL-2.0", "Unlicense", "Zlib"];
-const NOT_OPEN_SOURCE = ["BUSL-1.1", "Elastic-2.0", "SSPL-1.0"];
 const LICENCES = join(dirname(fileURLToPath(import.meta.url)), "licences");
-const LICENCE_FILE = /^(licen[cs]e|copying|unlicense)([.-].*)?$/i;
-export const MIN_SIMILARITY = 0.9;
+// Every file at the top of the repository whose name says it is a licence must match one.
+const LICENCE_FILE = /licen[cs]e|copying/i;
 
 export const BOM = "sbom.spdx.json";
+const LOCKFILE = "package-lock.json";
+// Lockfiles npm ci would read instead of package-lock.json, or that other installers read: the
+// scans read package-lock.json only, so a repository with one of these is refused.
+const OTHER_LOCKFILES = ["npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"];
+export const REGISTRY = "https://registry.npmjs.org/";
 const HIGH = 7.0;
 const CRITICAL = 9.0;
 
 class Refusal extends Error {}
 
-// The words of a licence text, as a set: case, punctuation, URLs and copyright lines (whose
-// holders and years vary) left out, so the same licence matches however it was laid out.
+// The licence check compares word sequences: case, punctuation, layout and the spelling "licence"
+// don't count, and nothing else may differ from an SPDX template, apart from three things. Lines
+// that are only a copyright notice are skipped. A template's variable parts (see
+// https://spdx.github.io/spdx-spec/v2.3/license-matching-guidelines-and-templates/) match the
+// alternatives they list; where one allows any text, such as the holder named in a disclaimer, it
+// matches at most a few words, none of them a word that could add a condition. And the heading
+// "END OF TERMS AND CONDITIONS", which some copies of a licence have and others don't, is ignored.
+const CONDITION_WORDS = new Set(["not", "no", "never", "except", "unless", "only", "may", "must", "shall", "provided", "without", "use", "sell", "resale", "commercial", "permission", "permitted", "forbid", "forbids", "prohibit", "prohibits", "prohibited"]);
+const COPYRIGHT_LINE = /^[^a-z0-9©]*(copyright\s*(\(c\)|©)|copyright\s+[[<{]?(\d|yyyy|year)|(\(c\)|©)\s*[[<{]?(\d|yyyy|year))/i;
+const isCopyrightLine = (line) => COPYRIGHT_LINE.test(line) && !licenceWords(line).some((w) => CONDITION_WORDS.has(w));
+
 function licenceWords(text) {
-  return new Set(text.toLowerCase()
-    .replace(/^\s*(copyright\b|\(c\)|©).*$/gm, " ")
-    .replace(/https?:\/\/\S+/g, " ")
-    .replace(/licence/g, "license")
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean));
+  return text.normalize("NFKC").toLowerCase().replace(/licence/g, "license").replace(/https/g, "http").split(/[^a-z0-9]+/).filter(Boolean);
 }
 
-// Sørensen–Dice similarity of two word sets: 1 for the same words, 0 for none in common.
-function similarity(a, b) {
-  let shared = 0;
-  for (const w of a) if (b.has(w)) shared += 1;
-  return (2 * shared) / (a.size + b.size);
+// A template is a sequence of nodes: { word }, { alt: [sequence, ...] } (one of), { name: n } (one
+// to n words, none of them CONDITION_WORDS), and { bullet: n } (up to n short words, such as "1"
+// or "a" from "1." or "(a)").
+const words = (text) => licenceWords(text).map((word) => ({ word }));
+const sequence = (...items) => items.flatMap((i) => (typeof i === "string" ? words(i) : [i]));
+const oneOf = (...choices) => ({ alt: choices.map((c) => (typeof c === "string" ? words(c) : c)) });
+const optional = (...items) => ({ alt: [sequence(...items), []] });
+const holder = { name: 10 };
+// The variable parts the templates use, by their "match" pattern; any other stops the check, so a
+// new template has to be looked at before it is used.
+const VARIABLES = {
+  ".+": [holder],
+  ".*": [optional(holder)],
+  ".{0,20}": [{ bullet: 3 }],
+  ".{54,64}": [{ name: 14 }],
+  "()|( of the theme)": [optional("of the theme")],
+  "(BSD Zero[ -]Clause|Zero[ -]Clause BSD)( License)?( \\(0BSD\\))?": [oneOf("bsd zero clause", "zero clause bsd"), optional("license"), optional("0bsd")],
+  "(SOFTWARE)|(THEME)": [oneOf("software", "theme")],
+  "(The )?ISC License( \\(ISC[L]?\\))?:?": [optional("the"), ...words("isc license"), optional(oneOf("isc", "iscl"))],
+  "(To obtain permission, contact .*)?": [optional("to obtain permission contact", holder)],
+  ",|": [],
+  "EXPRESS(ED)?": [oneOf("express", "expressed")],
+};
+const BSD_CLAUSE_3 = [oneOf(
+  sequence("the name of", holder, "may not"),
+  sequence("neither the", oneOf("name", "names"), "of", holder, "nor the names of", oneOf("its", "their", "any"), "contributors may"),
+  sequence("neither the name of", holder, "nor the names of its authors and contributors may"),
+  sequence("neither the name of", holder, "nor the names of", optional("specific"), "contributors may"),
+  sequence("neither the name", holder, "nor the names of contributors may"),
+  sequence("the names of", oneOf("its", "any", "the"), "contributors may not"),
+  sequence("none of the names of", holder, "and any contributors may"),
+  sequence("neither my name", holder, "nor the names of contributors to this code may"),
+  sequence("neither name of copyright holders nor the names of its contributors may"),
+)];
+const END_OF_TERMS = licenceWords("end of terms and conditions");
+
+function withoutEndOfTerms(nodes) {
+  const out = [];
+  for (const node of nodes) {
+    out.push(node.alt ? { alt: node.alt.map(withoutEndOfTerms) } : node);
+    const tail = out.slice(-END_OF_TERMS.length);
+    if (tail.length === END_OF_TERMS.length && tail.every((n, i) => n.word === END_OF_TERMS[i])) out.length -= END_OF_TERMS.length;
+  }
+  return out;
 }
+
+function variable(name, match) {
+  if (name === "organizationClause3") return BSD_CLAUSE_3;
+  if (match in VARIABLES) return VARIABLES[match];
+  const choices = match.replace(/\\s\+/g, " ");
+  if (/^[A-Za-z ]*(\|[A-Za-z ]*)+$/.test(choices)) return [oneOf(...choices.split("|"))];
+  throw new Error(`The licence templates have a variable part not handled here: ${name}, ${match}`);
+}
+
+function parseTemplate(template) {
+  const stack = [[]];
+  // The template's own copyright lines are optional, as a copy's are skipped.
+  const lines = template.split("\n").map((l) => (isCopyrightLine(l) ? `<<beginOptional>>${l}<<endOptional>>` : l));
+  for (const part of lines.join("\n").split(/(<<beginOptional>>|<<endOptional>>|<<var;.*?">>)/)) {
+    if (part === "<<beginOptional>>") stack.push([]);
+    else if (part === "<<endOptional>>") stack.at(-2).push({ alt: [stack.pop(), []] });
+    else if (part.startsWith("<<var;")) {
+      const name = part.match(/name="([^"]*)"/)[1];
+      // A copyright notice, with the word "Copyright" before it when there is one: skipped.
+      if (name === "copyright") { if (stack.at(-1).at(-1)?.word === "copyright") stack.at(-1).pop(); }
+      else stack.at(-1).push(...variable(name, part.match(/match="(.*)">>$/)[1]));
+    } else stack.at(-1).push(...words(part));
+  }
+  if (stack.length !== 1) throw new Error("A licence template's optional parts don't balance.");
+  return withoutEndOfTerms(stack[0]);
+}
+
+function licenceTokens(text) {
+  const kept = text.split("\n").filter((l) => !isCopyrightLine(l)).join("\n");
+  return withoutEndOfTerms(words(kept)).map((n) => n.word);
+}
+
+// Walks the template once, keeping every position in the text that the nodes so far can end at,
+// so a long licence is checked in linear time.
+function advance(nodes, positions, tokens) {
+  for (const node of nodes) {
+    if (positions.size === 0) break;
+    const next = new Set();
+    if (node.word) {
+      for (const p of positions) if (tokens[p] === node.word) next.add(p + 1);
+    } else if (node.alt) {
+      for (const choice of node.alt) for (const p of advance(choice, positions, tokens)) next.add(p);
+    } else if (node.name) {
+      for (const p of positions) {
+        for (let k = 0; k < node.name && p + k < tokens.length && !CONDITION_WORDS.has(tokens[p + k]); k++) next.add(p + k + 1);
+      }
+    } else {
+      for (const p of positions) {
+        next.add(p);
+        for (let k = 0; k < node.bullet && /^[a-z0-9]{1,4}$/.test(tokens[p + k] ?? ""); k++) next.add(p + k + 1);
+      }
+    }
+    positions = next;
+  }
+  return positions;
+}
+
+const matchesTemplate = (nodes, tokens) => advance(nodes, new Set([0]), tokens).has(tokens.length);
 
 let templates;
 function licenceTemplates() {
-  templates ??= [...OPEN_SOURCE, ...NOT_OPEN_SOURCE].map((id) => ({ id, words: licenceWords(readFileSync(join(LICENCES, `${id}.txt`), "utf8")) }));
+  templates ??= OPEN_SOURCE.map((id) => ({ id, nodes: parseTemplate(readFileSync(join(LICENCES, `${id}.template.txt`), "utf8")) }));
   return templates;
 }
 
-// The best-matching licence of each licence file at the top of `dir`.
-export function detectLicences(dir) {
-  const found = [];
+export function checkLicence(dir, kitCommit) {
+  const files = {};
+  const problems = [];
   for (const name of readdirSync(dir).sort()) {
     if (!LICENCE_FILE.test(name)) continue;
     const path = join(dir, name);
-    if (!lstatSync(path).isFile()) continue;
-    const words = licenceWords(readFileSync(path, "utf8"));
-    let best = { id: null, similarity: 0 };
-    for (const t of licenceTemplates()) {
-      const s = similarity(words, t.words);
-      if (s > best.similarity) best = { id: t.id, similarity: s };
+    if (!lstatSync(path).isFile()) {
+      problems.push(`${name}: a licence must be a file, not a folder or a symbolic link.`);
+      continue;
     }
-    found.push({ file: name, ...best });
+    const tokens = licenceTokens(readFileSync(path, "utf8"));
+    const match = licenceTemplates().find((t) => matchesTemplate(t.nodes, tokens));
+    if (match) files[name] = match.id;
+    else problems.push(`${name}: not the text of an accepted open-source licence (${OPEN_SOURCE.join(", ")}), word for word, apart from copyright lines.`);
   }
-  return found;
-}
-
-export function checkLicence(dir, kitCommit) {
-  const found = detectLicences(dir);
-  const open = found.find((f) => f.similarity >= MIN_SIMILARITY && OPEN_SOURCE.includes(f.id));
-  const scan = { tool: "App Kit license check", version: kitCommit, passed: Boolean(open) };
-  if (open) Object.assign(scan, { license: open.id, file: open.file, similarity: Number(open.similarity.toFixed(3)) });
-  const problems = open ? [] : found.length
-    ? found.map((f) => `${f.file}: not an open-source licence (closest: ${f.id}, ${f.similarity.toFixed(2)} similar; at least ${MIN_SIMILARITY} to an open-source licence is needed).`)
-    : ["No licence file (LICENSE, LICENCE, COPYING or UNLICENSE) at the top of the repository."];
-  return { scan, problems };
+  if (Object.keys(files).length === 0 && problems.length === 0) problems.push("No licence file (such as LICENSE, LICENCE or COPYING) at the top of the repository.");
+  return { scan: { tool: "App Kit license check", version: kitCommit, on: ["source"], passed: problems.length === 0, files }, problems };
 }
 
 // clamscan's output: its --version line, the files it found something in, and its summary.
 export function readClamav(text) {
   const version = text.match(/^ClamAV ([\d.]+)\/(\d+)\//m);
-  const scanned = text.match(/^Scanned files: (\d+)$/m);
-  const infected = text.match(/^Infected files: (\d+)$/m);
+  // The summary is the last thing clamscan prints; a file name with a line break in it can't stand in for it.
+  const scanned = [...text.matchAll(/^Scanned files: (\d+)$/gm)].at(-1);
+  const infected = [...text.matchAll(/^Infected files: (\d+)$/gm)].at(-1);
   if (!version || !scanned || !infected) throw new Error(`ClamAV's output wasn't understood:\n${text}`);
   const problems = text.split("\n").filter((l) => l.endsWith(" FOUND")).map((l) => l.replace(/^\/scan\//, ""));
   const found = Number(infected[1]);
   return {
-    scan: { ...TOOLS.clamav, version: version[1], database: Number(version[2]), passed: found === 0 && problems.length === 0, files: Number(scanned[1]), found },
+    scan: { ...TOOLS.clamav, version: version[1], database: Number(version[2]), on: ["build"], passed: found === 0 && problems.length === 0, files: Number(scanned[1]), found },
     problems,
   };
+}
+
+// The registry's own record of a package version: its integrity, or for an old package only its
+// sha1 as hex.
+async function registryDist(name, version) {
+  const response = await fetch(`${REGISTRY}${name.replace("/", "%2f")}/${encodeURIComponent(version)}`);
+  if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+  return (await response.json()).dist ?? {};
+}
+
+// Ties every package the build installs to the package OSV-Scanner checks under its name and
+// version: each comes from the public npm registry at the address for that name and version, with
+// the integrity the registry gives it, so npm ci can install nothing else in its place.
+export async function checkLockfile(source, lookup = registryDist) {
+  const problems = [];
+  for (const other of OTHER_LOCKFILES) {
+    if (existsSync(join(source, other))) problems.push(`${other}: only package-lock.json is read by the scans; remove ${other}.`);
+  }
+  const lock = JSON.parse(readFileSync(join(source, LOCKFILE), "utf8"));
+  if (!(lock.lockfileVersion >= 2) || typeof lock.packages !== "object") {
+    return { problems: [...problems, `${LOCKFILE} is lockfileVersion ${lock.lockfileVersion}; run npm install with npm 7 or later to write version 2 or 3.`], packages: 0 };
+  }
+  const wanted = new Map();
+  for (const [path, entry] of Object.entries(lock.packages)) {
+    if (path === "") continue;
+    if (entry.link) { problems.push(`${path}: a link to a folder (a workspace or file: dependency), not a package from the registry.`); continue; }
+    if (entry.inBundle) continue; // inside its parent's tarball, which is checked
+    const name = entry.name ?? path.slice(path.lastIndexOf("node_modules/") + "node_modules/".length);
+    const expected = `${REGISTRY}${name}/-/${name.split("/").pop()}-${entry.version}.tgz`;
+    if (entry.resolved !== expected) { problems.push(`${path}: resolved from ${entry.resolved ?? "nowhere"}, not ${expected}.`); continue; }
+    if (typeof entry.integrity !== "string") { problems.push(`${path}: has no integrity.`); continue; }
+    wanted.set(`${name}@${entry.version}`, { path, name, version: entry.version, integrity: entry.integrity.split(/\s+/) });
+  }
+  const queue = [...wanted.values()];
+  const worker = async () => {
+    for (let p = queue.shift(); p; p = queue.shift()) {
+      let dist;
+      try {
+        dist = await lookup(p.name, p.version);
+      } catch (e) {
+        problems.push(`${p.path}: ${p.name}@${p.version} couldn't be looked up on the registry (${e.message}).`);
+        continue;
+      }
+      const registry = dist.integrity ?? (dist.shasum && `sha1-${Buffer.from(dist.shasum, "hex").toString("base64")}`);
+      if (!registry || !p.integrity.includes(registry)) problems.push(`${p.path}: its integrity isn't the registry's for ${p.name}@${p.version}.`);
+    }
+  };
+  await Promise.all(Array.from({ length: 16 }, worker));
+  return { problems: problems.sort(), packages: wanted.size };
 }
 
 const noSeverities = () => ({ critical: 0, high: 0, lower: 0, unknown: 0 });
@@ -143,41 +291,74 @@ function advisorySeverity(group, vulnerabilities) {
   return rated.some((r) => r === "MODERATE" || r === "MEDIUM" || r === "LOW") ? "lower" : "unknown";
 }
 
-// osv-scanner's JSON (with --all-packages). A package is a dev dependency when the lockfile marks
-// it as one; everything else is counted as shipped by the build.
+// osv-scanner's JSON (with --all-packages). Every package in the lockfile counts, dev
+// dependencies too: a bundler copies whatever the app imports into the build, wherever
+// package.json lists it. Packages and advisories are counted by group, but none is exempt.
 export function readOsv(report) {
-  const packages = { shipped: 0, dev: 0 };
-  const advisories = { shipped: noSeverities(), dev: noSeverities() };
+  const packages = { production: 0, dev: 0 };
+  const advisories = { production: noSeverities(), dev: noSeverities() };
   const problems = [];
   for (const result of report.results ?? []) {
     for (const p of result.packages ?? []) {
-      const kind = (p.dependency_groups ?? []).includes("dev") ? "dev" : "shipped";
-      packages[kind] += 1;
-      for (const group of p.groups ?? []) {
-        const severity = advisorySeverity(group, p.vulnerabilities ?? []);
-        advisories[kind][severity] += 1;
-        if (kind === "shipped" && (severity === "critical" || severity === "high")) {
-          problems.push(`${p.package.name}@${p.package.version}: ${group.ids.join(", ")} (${severity}).`);
+      const group = (p.dependency_groups ?? []).includes("dev") ? "dev" : "production";
+      packages[group] += 1;
+      for (const advisory of p.groups ?? []) {
+        const severity = advisorySeverity(advisory, p.vulnerabilities ?? []);
+        advisories[group][severity] += 1;
+        if (severity === "critical" || severity === "high") {
+          problems.push(`${p.package.name}@${p.package.version}: ${advisory.ids.join(", ")} (${severity}).`);
         }
       }
     }
   }
-  return { scan: { ...TOOLS.osv, passed: problems.length === 0, lockfile: "package-lock.json", packages, advisories }, problems };
+  return { scan: { ...TOOLS.osv, on: ["lockfile"], passed: problems.length === 0, lockfile: LOCKFILE, packages, advisories }, problems };
 }
 
+// Gitleaks' JSON findings, for the source and for the build.
 export function readGitleaks(findings) {
-  const problems = findings.map((f) => `${String(f.File).replace(/^\/src\//, "")}:${f.StartLine}: ${f.RuleID}.`);
-  return { scan: { ...TOOLS.gitleaks, passed: findings.length === 0, found: findings.length }, problems };
+  const problems = [];
+  const found = {};
+  for (const [on, list] of Object.entries(findings)) {
+    found[on] = list.length;
+    for (const f of list) problems.push(`${on}: ${String(f.File).replace(/^\/scan\//, "")}:${f.StartLine}: ${f.RuleID}.`);
+  }
+  return { scan: { ...TOOLS.gitleaks, on: Object.keys(findings), passed: problems.length === 0, found }, problems };
 }
 
-// CodeQL's SARIF. A result is a security alert when its rule has a security-severity, which GitHub
-// rates critical from 9.0 and high from 7.0. Results are counted whether or not the source marks
-// them suppressed.
-export function readCodeql(sarif) {
+// The files CodeQL's JavaScript extractor reads, by extension, outside node_modules (which npm ci
+// replaces) and .git.
+const CODE_FILE = /\.(c|m)?(j|t)sx?$|\.vue$|\.html?$/i;
+
+export function codeFiles(dir, prefix = "") {
+  const found = [];
+  for (const entry of readdirSync(join(dir, prefix), { withFileTypes: true })) {
+    const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory() && entry.name !== "node_modules" && entry.name !== ".git") found.push(...codeFiles(dir, path));
+    else if (entry.isFile() && CODE_FILE.test(entry.name)) found.push(path);
+  }
+  return found.sort();
+}
+
+// CodeQL's SARIF, the queries the suite resolved to, and the source's code files. A result is a
+// security alert when its rule has a security-severity, which GitHub rates critical from 9.0 and
+// high from 7.0. Results are counted whether or not the source marks them suppressed. The scan
+// also fails when a query came from anywhere but the bundle, when a file failed to extract, or
+// when a code file wasn't extracted at all (CodeQL skips minified files, for one), since then
+// no alerts would mean nothing was checked.
+export function readCodeql(sarif, queries, files) {
   const alerts = { critical: 0, high: 0, lower: 0 };
   let other = 0;
   const problems = [];
+  const outside = queries.filter((q) => !q.startsWith(CODEQL_QUERIES));
+  if (outside.length || queries.length === 0) problems.push(`The suite resolved to ${queries.length} queries, ${outside.length} of them outside the CodeQL bundle: ${outside.slice(0, 3).join(", ")}.`);
+  const extracted = new Set();
   for (const run of sarif.runs ?? []) {
+    for (const n of run.invocations?.flatMap((i) => i.toolExecutionNotifications ?? []) ?? []) {
+      const id = n.descriptor?.id;
+      const uri = n.locations?.[0]?.physicalLocation?.artifactLocation?.uri ?? "?";
+      if (id === "js/diagnostics/successfully-extracted-files") extracted.add(uri);
+      else if (id === "js/diagnostics/extraction-errors" || id === "js/parse-error" || n.level === "error") problems.push(`${uri}: CodeQL couldn't extract it: ${n.message?.text ?? id}`);
+    }
     const severity = new Map();
     for (const component of [run.tool.driver, ...(run.tool.extensions ?? [])]) {
       for (const rule of component.rules ?? []) {
@@ -197,39 +378,55 @@ export function readCodeql(sarif) {
       }
     }
   }
+  const skipped = files.filter((f) => !extracted.has(f));
+  for (const f of skipped) problems.push(`${f}: CodeQL didn't analyse it.`);
+  if (files.length === 0) problems.push("The source has no JavaScript or TypeScript for CodeQL to analyse.");
   const { tool, version, bundle, sha256, suite } = TOOLS.codeql;
-  return { scan: { tool, version, bundle, sha256, suite: basename(suite, ".qls"), passed: problems.length === 0, alerts, other }, problems };
+  return {
+    scan: { tool, version, bundle, sha256, suite: basename(suite, ".qls"), on: ["source"], passed: problems.length === 0, files: { code: files.length, extracted: files.length - skipped.length }, alerts, other },
+    problems,
+  };
 }
 
 function docker(args, allowed = [0]) {
-  const run = spawnSync("docker", ["run", "--rm", "--quiet", "--platform", "linux/amd64", ...args], { encoding: "utf8", maxBuffer: 1 << 30, stdio: ["ignore", "pipe", "inherit"] });
+  const run = spawnSync("docker", ["run", "--rm", "--quiet", "--platform", "linux/amd64", ...args], { encoding: "utf8", maxBuffer: 1 << 30, stdio: ["ignore", "pipe", "pipe"] });
   if (run.error) throw run.error;
+  // The tools' messages name the app's files, so each line is prefixed: a line can't then start
+  // with "::" and be read as a workflow command.
+  if (run.stderr) process.stderr.write(run.stderr.replace(/^/gm, "  | "));
   if (!allowed.includes(run.status)) throw new Error(`${args.find((a) => a.includes("@sha256:"))} exited with ${run.status}.`);
   return run.stdout;
 }
 
-function runClamav(build) {
-  // freshclam must succeed: a scan with the image's own database would miss everything since it was built.
-  return docker(["--entrypoint", "sh", "-v", `${build}:/scan:ro`, TOOLS.clamav.image, "-c",
-    "freshclam --quiet --stdout || exit 3; clamscan --version; clamscan --recursive --infected --alert-exceeds-max=yes --stdout /scan"], [0, 1]);
+// The database is updated first, with the network; freshclam must succeed, since a scan with the
+// image's own database would miss everything since it was built. The scan itself has no network.
+function runClamav(build, work) {
+  const db = join(work, "clamav");
+  mkdirSync(db, { mode: 0o777 });
+  chmodSync(db, 0o777);
+  docker(["--entrypoint", "sh", "-v", `${db}:/db`, TOOLS.clamav.image, "-c", "cp /var/lib/clamav/*.cvd /db/ && freshclam --datadir=/db --quiet --stdout"]);
+  return docker(["--network", "none", "--entrypoint", "sh", "-v", `${db}:/db:ro`, "-v", `${build}:/scan:ro`, TOOLS.clamav.image, "-c",
+    "clamscan --database=/db --version; clamscan --database=/db --recursive --infected --alert-exceeds-max=yes --alert-encrypted=yes --stdout /scan"], [0, 1]);
 }
 
 function runOsv(source, config) {
   return docker(["-v", `${source}:/src:ro`, "-v", `${config}:/config:ro`, TOOLS.osv.image,
-    "scan", "source", "--config", "/config/osv-scanner.toml", "--lockfile", "/src/package-lock.json", "--format", "json", "--all-packages", "--verbosity", "error"], [0, 1]);
+    "scan", "source", "--config", "/config/osv-scanner.toml", "--lockfile", `/src/${LOCKFILE}`, "--format", "json", "--all-packages", "--verbosity", "error"], [0, 1]);
 }
 
-function runGitleaks(source, config) {
-  return docker(["--network", "none", "-v", `${source}:/src:ro`, "-v", `${config}:/config:ro`, TOOLS.gitleaks.image,
-    "dir", "/src", "--config", "/config/gitleaks.toml", "--gitleaks-ignore-path", "/config/empty", "--ignore-gitleaks-allow",
+function runGitleaks(dir, config) {
+  return docker(["--network", "none", "-v", `${dir}:/scan:ro`, "-v", `${config}:/config:ro`, TOOLS.gitleaks.image,
+    "dir", "/scan", "--config", "/config/gitleaks.toml", "--gitleaks-ignore-path", "/config/empty", "--ignore-gitleaks-allow",
     "--redact", "--no-banner", "--log-level", "error", "--exit-code", "0", "--report-format", "json", "--report-path", "-"]);
 }
 
 function runSyft(source, config, name, version) {
   return docker(["--network", "none", "-e", "SYFT_CHECK_FOR_APP_UPDATE=false", "-v", `${source}:/src:ro`, "-v", `${config}:/config:ro`, TOOLS.syft.image,
-    "scan", "file:/src/package-lock.json", "--config", "/config/syft.yaml", "--output", "spdx-json", "--source-name", name, "--source-version", version, "--quiet"]);
+    "scan", `file:/src/${LOCKFILE}`, "--config", "/config/syft.yaml", "--output", "spdx-json", "--source-name", name, "--source-version", version, "--quiet"]);
 }
 
+// The suite is resolved and run with the bundle's packs as the only search path, and the working
+// folder outside the source, so no qlpack in the app's repository can stand in for the bundle's.
 async function runCodeql(source, work) {
   const response = await fetch(TOOLS.codeql.bundle);
   if (!response.ok) throw new Error(`Downloading CodeQL failed: ${response.status} ${response.statusText}.`);
@@ -239,15 +436,20 @@ async function runCodeql(source, work) {
   writeFileSync(join(work, "codeql.tar.zst"), bundle);
   const untar = spawnSync("tar", ["--zstd", "-xf", "codeql.tar.zst"], { cwd: work, stdio: "inherit" });
   if (untar.status !== 0) throw new Error("Unpacking the CodeQL bundle failed.");
-  return docker(["--network", "none", "-e", "HOME=/tmp", "-e", "CODEQL_ALLOW_INSTALLATION_ANYWHERE=true", "-v", `${join(work, "codeql")}:/codeql:ro`, "-v", `${source}:/src:ro`, TOOLS.codeql.image, "sh", "-c",
-    `/codeql/codeql database create /tmp/db --language=javascript-typescript --build-mode=none --source-root=/src --quiet >&2 && /codeql/codeql database analyze /tmp/db ${TOOLS.codeql.suite} --format=sarif-latest --output=/tmp/results.sarif --quiet >&2 && cat /tmp/results.sarif`]);
+  const results = join(work, "codeql-results");
+  mkdirSync(results, { mode: 0o777 });
+  chmodSync(results, 0o777);
+  const packs = "--search-path=/codeql/qlpacks";
+  docker(["--network", "none", "-w", "/tmp", "-e", "HOME=/tmp", "-e", "CODEQL_ALLOW_INSTALLATION_ANYWHERE=true", "-v", `${join(work, "codeql")}:/codeql:ro`, "-v", `${source}:/src:ro`, "-v", `${results}:/out`, TOOLS.codeql.image, "sh", "-c",
+    `/codeql/codeql resolve queries ${packs} --format=json ${TOOLS.codeql.suite} > /out/queries.json && /codeql/codeql database create /tmp/db --language=javascript-typescript --build-mode=none --source-root=/src --quiet >&2 && /codeql/codeql database analyze /tmp/db ${packs} ${TOOLS.codeql.suite} --format=sarif-latest --output=/out/results.sarif --quiet >&2`]);
+  return { sarif: JSON.parse(readFileSync(join(results, "results.sarif"), "utf8")), queries: JSON.parse(readFileSync(join(results, "queries.json"), "utf8")) };
 }
 
 const CONFIG = {
   // The tools' own rules, and nothing the app's repository says.
   "gitleaks.toml": "[extend]\nuseDefault = true\n",
   "osv-scanner.toml": "",
-  "syft.yaml": "check-for-app-update: false\njavascript:\n  include-dev-dependencies: false\n  search-remote-licenses: false\n",
+  "syft.yaml": "check-for-app-update: false\njavascript:\n  include-dev-dependencies: true\n  search-remote-licenses: false\n",
 };
 
 export async function scanRelease({ source, build, out, name, version, kitCommit }) {
@@ -265,11 +467,16 @@ export async function scanRelease({ source, build, out, name, version, kitCommit
 
   let results;
   try {
+    const lockfile = await checkLockfile(source);
+    const dependencies = readOsv(JSON.parse(runOsv(source, config)));
+    dependencies.problems.unshift(...lockfile.problems);
+    Object.assign(dependencies.scan, { registry: REGISTRY, passed: dependencies.problems.length === 0 });
+    const codeql = await runCodeql(source, work);
     results = {
-      malware: readClamav(runClamav(build)),
-      dependencies: readOsv(JSON.parse(runOsv(source, config))),
-      secrets: readGitleaks(JSON.parse(runGitleaks(source, config))),
-      code: readCodeql(JSON.parse(await runCodeql(source, work))),
+      malware: readClamav(runClamav(build, work)),
+      dependencies,
+      secrets: readGitleaks({ source: JSON.parse(runGitleaks(source, config)), build: JSON.parse(runGitleaks(build, config)) }),
+      code: readCodeql(codeql.sarif, codeql.queries, codeFiles(source)),
       license: checkLicence(source, kitCommit),
     };
     const bom = runSyft(source, config, name, version);
@@ -301,7 +508,9 @@ async function main() {
     const failed = Object.entries(results).filter(([, r]) => !r.scan.passed);
     for (const [key, r] of failed) {
       console.log(`\n${key}:`);
-      for (const p of r.problems) console.log(`- ${p}`);
+      // File names come from the app's repository: control characters are shown as "?", so a name
+      // can't start a new line of the log.
+      for (const p of r.problems) console.log(`- ${p.replace(/[\u0000-\u001f\u007f]/g, "?")}`);
     }
     if (failed.length) process.exit(1);
   } catch (e) {

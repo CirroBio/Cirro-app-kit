@@ -4,9 +4,11 @@ name: release gallery app
 # v<semver> is pushed. See docs/publishing-gallery-apps.md, and templates/gallery-app/ for the
 # caller.
 #
-#   build    npm ci, the build, and early runs of scan.py and the cirro-app.json checks. Runs the
-#            app's own code, which could change the App Kit's files in this job, so it gets a
-#            read-only token and its checks only save time.
+#   build    npm ci without install scripts, then the build with no network, so the build can
+#            only be made from the repository and the packages its lockfile names; then early
+#            runs of scan.py and the cirro-app.json checks. Runs the app's own code, which could
+#            change the App Kit's files in this job, so it gets a read-only token and its checks
+#            only save time.
 #   publish  runs only App Kit code: checks again, runs the scans (malware, dependencies, secrets,
 #            code, licence) and writes a bill of materials, adds the build to the gh-pages branch
 #            as <site-folder>/releases/<tag>/, with every file's sha256 and the scan results in its
@@ -33,7 +35,7 @@ on:
   workflow_call:
     inputs:
       build-command:
-        description: The command that builds the app, run after npm ci.
+        description: The command that builds the app, run after npm ci in a Node 22 container with no network.
         type: string
         default: npm run build
       build-folder:
@@ -98,13 +100,29 @@ jobs:
           cache: npm
           cache-dependency-path: app/package-lock.json
 
+      # Install scripts are off, so installing runs no code from the packages. The publish job checks
+      # that each package in the lockfile is the registry's, with the registry's integrity.
       - name: Install
         working-directory: app
-        run: npm ci --no-audit --no-fund
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
+      # With no network, the build is made only from the repository and the installed packages,
+      # which are what the publish job scans. The image is the one scan_release.mjs runs CodeQL in.
       - name: Build
-        working-directory: app
-        run: bash -c "$BUILD_COMMAND"
+        env:
+          BUILD_IMAGE: docker.io/library/node@sha256:3f85f6ebae3420802287ac84c5d8f12390b5b594d1348c23940151ea59a2e3e6
+        run: |
+          docker run --rm --network none --platform linux/amd64 --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$PWD/app:/app" -w /app "$BUILD_IMAGE" bash -c "$BUILD_COMMAND"
+
+      # The upload follows symbolic links, so one in the build could upload a file from the runner.
+      - name: Refuse symbolic links in the build
+        run: |
+          links=$(find "app/$BUILD_FOLDER" -type l)
+          if [[ -n "$links" ]]; then
+            echo "The build has symbolic links, which a release can't hold."
+            exit 1
+          fi
 
       # Early runs of the checks the publish job makes, so a failing release stops here.
       - name: Scan
@@ -190,10 +208,14 @@ jobs:
       # from a bundle pinned by sha256) with the source and build mounted read-only, and none runs
       # anything from the app's repository; see tools/scan_release.mjs. A failed scan stops the
       # release here, before anything is signed.
+      # The tools' output names the app's files, so workflow commands are off while they run.
       - name: Scan for malware, vulnerable dependencies, secrets, unsafe code and a licence
         env:
           KIT_SHA: ${{ job.workflow_sha }}
         run: |
+          token=$(openssl rand -hex 16)
+          echo "::stop-commands::$token"
+          trap 'echo "::$token::"' EXIT
           node kit/tools/scan_release.mjs --source repo --build build --out scans \
             --name "$GITHUB_REPOSITORY" --version "$TAG" --kit-commit "$KIT_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -232,7 +254,8 @@ jobs:
           node ../kit/tools/publish_release.mjs verify --site "../$CHECKED_DIR"
 
       # SLSA build provenance for one file, the release's cirro-app.json, which lists every other
-      # file's sha256 (the bill of materials among them) and the scan results. Signed before it is pushed, so a published release always has its signature.
+      # file's sha256 (the bill of materials among them) and the scan results. Signed before it is
+      # pushed, so a published release always has its signature.
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ env.CHECKED_DIR }}/releases/${{ env.TAG }}/cirro-app.json
