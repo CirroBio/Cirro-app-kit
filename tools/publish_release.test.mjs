@@ -37,13 +37,13 @@ test("publishes releases newest first, with a hash for every file", () => {
 test("adds the scan results to release, and the bill of materials as a listed file", () => {
   const site = mkdtempSync(join(tmpdir(), "site-"));
   const results = build({ "scans.json": '{"secrets":{"tool":"Gitleaks","passed":true}}', "sbom.spdx.json": '{"spdxVersion":"SPDX-2.3"}' });
-  publish({ build: build({ "index.html": "a" }), site, tag: "v1", scans: join(results, "scans.json"), bom: join(results, "sbom.spdx.json") });
+  publish({ build: build({ "index.html": "a" }), site, tag: "v1", scans: join(results, "scans.json"), sbom: join(results, "sbom.spdx.json") });
   const manifest = JSON.parse(readFileSync(join(site, "releases/v1/cirro-app.json"), "utf8"));
   assert.deepEqual(manifest.release.scans, { secrets: { tool: "Gitleaks", passed: true } });
-  assert.equal(manifest.release.bom, "sbom.spdx.json");
+  assert.equal(manifest.release.sbom, "sbom.spdx.json");
   assert.equal(manifest.files["sbom.spdx.json"], sha256('{"spdxVersion":"SPDX-2.3"}'));
   assert.deepEqual(verify({ site }), []);
-  assert.throws(() => publish({ build: build({ "index.html": "a", "sbom.spdx.json": "{}" }), site, tag: "v2", bom: join(results, "sbom.spdx.json") }), /bill of materials/);
+  assert.throws(() => publish({ build: build({ "index.html": "a", "sbom.spdx.json": "{}" }), site, tag: "v2", sbom: join(results, "sbom.spdx.json") }), /bill of materials/);
 });
 
 test("never changes a published release", () => {

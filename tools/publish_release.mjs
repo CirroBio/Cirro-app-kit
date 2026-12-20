@@ -5,7 +5,7 @@
 //
 //   node publish_release.mjs publish --build dist --site site --tag v1.4 \
 //        [--commit <sha>] [--repository owner/repo] [--published <ISO date>] \
-//        [--scans scans.json] [--bom sbom.spdx.json]
+//        [--scans scans.json] [--sbom sbom.spdx.json]
 //   node publish_release.mjs verify --site site [--earlier <folder>]
 //   node publish_release.mjs fetch-live --url https://owner.github.io/repo/ --to <folder>
 //
@@ -75,7 +75,7 @@ function readVersionsFile(file) {
   return versions;
 }
 
-export function publish({ build, site, tag, commit, repository, scans, bom, published = new Date().toISOString() }) {
+export function publish({ build, site, tag, commit, repository, scans, sbom, published = new Date().toISOString() }) {
   if (!TAG.test(tag ?? "")) throw new Refusal(`"${tag}" cannot be a release tag: use letters, digits, ".", "_" and "-", starting with a letter or digit.`);
   if (!existsSync(build) || !lstatSync(build).isDirectory()) throw new Refusal(`No build folder at ${build}. Build the app first.`);
   const versions = readVersions(site);
@@ -94,7 +94,7 @@ export function publish({ build, site, tag, commit, repository, scans, bom, publ
   }
   const entry = typeof own.entry === "string" ? own.entry : "index.html";
   if (!files.includes(entry)) throw new Refusal(`The build has no ${entry}, the page the gallery opens.`);
-  if (bom && files.includes(BOM)) throw new Refusal(`The build has a ${BOM}, the name the release's bill of materials is published under.`);
+  if (sbom && files.includes(BOM)) throw new Refusal(`The build has a ${BOM}, the name the release's bill of materials is published under.`);
 
   const listed = {};
   mkdirSync(target, { recursive: true });
@@ -105,15 +105,15 @@ export function publish({ build, site, tag, commit, repository, scans, bom, publ
     mkdirSync(join(target, ...path.split("/").slice(0, -1)), { recursive: true });
     copyFileSync(from, join(target, ...path.split("/")));
   }
-  if (bom) {
-    listed[BOM] = sha256(readFileSync(bom));
-    copyFileSync(bom, join(target, BOM));
+  if (sbom) {
+    listed[BOM] = sha256(readFileSync(sbom));
+    copyFileSync(sbom, join(target, BOM));
   }
   const release = { tag, published };
   if (commit) release.commit = commit;
   if (repository) release.repository = repository;
   if (scans) release.scans = JSON.parse(readFileSync(scans, "utf8"));
-  if (bom) release.bom = BOM;
+  if (sbom) release.sbom = BOM;
   const manifest = Buffer.from(`${JSON.stringify({ ...own, files: listed, release }, null, 2)}\n`);
   writeFileSync(join(target, MANIFEST), manifest);
 
@@ -239,7 +239,7 @@ async function main() {
       if (!/^https:\/\/.+\/$/.test(args.url ?? "")) throw new Refusal(`--url must be the site's https address, ending in "/".`);
       console.log((await fetchLive(args)) ? `Copied the live list of releases from ${args.url}.` : `${args.url} has no ${VERSIONS} yet.`);
     } else {
-      console.log("Usage:\n  publish_release.mjs publish --build <dir> --site <dir> --tag <tag> [--commit <sha>] [--repository <owner/repo>] [--published <ISO date>] [--scans <scans.json>] [--bom <sbom.spdx.json>]\n  publish_release.mjs verify --site <dir> [--earlier <dir>]\n  publish_release.mjs fetch-live --url <https address ending in /> --to <dir>");
+      console.log("Usage:\n  publish_release.mjs publish --build <dir> --site <dir> --tag <tag> [--commit <sha>] [--repository <owner/repo>] [--published <ISO date>] [--scans <scans.json>] [--sbom <sbom.spdx.json>]\n  publish_release.mjs verify --site <dir> [--earlier <dir>]\n  publish_release.mjs fetch-live --url <https address ending in /> --to <dir>");
       process.exit(2);
     }
   } catch (e) {

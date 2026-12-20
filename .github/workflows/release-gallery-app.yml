@@ -217,7 +217,7 @@ jobs:
           node kit/tools/publish_release.mjs publish \
             --build build --site "$SITE_DIR" --tag "$TAG" \
             --commit "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY" \
-            --scans scans/scans.json --bom scans/sbom.spdx.json | tee -a "$GITHUB_STEP_SUMMARY"
+            --scans scans/scans.json --sbom scans/sbom.spdx.json | tee -a "$GITHUB_STEP_SUMMARY"
           node kit/tools/publish_release.mjs verify --site "$SITE_DIR"
 
       # Checks the commit, not the working files: a fresh checkout of it, as the deploy job will see

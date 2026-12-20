@@ -122,7 +122,7 @@ The publish job runs these before it signs, on the build and on the repository a
 | `dependencies` | OSV-Scanner 2.8.0 | `package-lock.json` | a package the build ships has a high or critical advisory (CVSS 7.0 or more, or rated high or critical by an advisory with no score), or is reported malicious |
 | `secrets` | Gitleaks 8.30.1, its default rules | the repository | anything is found |
 | `code` | CodeQL 2.27.7, the `javascript-code-scanning` suite, no build | the repository | an alert has a security severity of 7.0 or more (high or critical) |
-| `licence` | the App Kit's licence check | the repository's top folder | no licence file matches an open-source licence |
+| `license` | the App Kit's licence check | the repository's top folder | no licence file matches an open-source licence |
 
 - **Shipped and dev dependencies.** OSV-Scanner reads which packages `package-lock.json` marks as dev dependencies (those reached only from `devDependencies`). Their advisories are counted in the results but don't fail the release; every other package counts as shipped. A bundler can still copy a dev dependency into the build, so list what the app imports at run time under `dependencies`.
 - **The app's own settings for the tools are ignored**: `osv-scanner.toml`, `.gitleaks.toml`, `.gitleaksignore`, `gitleaks:allow` comments, and CodeQL's suppression comments. A false positive has to be changed in the code.
@@ -142,9 +142,9 @@ The results go in the release's `cirro-app.json` as `release.scans`, which the s
     "secrets": { "tool": "Gitleaks", "version": "8.30.1", "image": "ghcr.io/gitleaks/gitleaks@sha256:…", "passed": true, "found": 0 },
     "code": { "tool": "CodeQL", "version": "2.27.7", "bundle": "https://github.com/github/codeql-action/releases/download/…", "sha256": "…", "suite": "javascript-code-scanning",
       "passed": true, "alerts": { "critical": 0, "high": 0, "lower": 1 }, "other": 0 },
-    "licence": { "tool": "App Kit licence check", "version": "<App Kit commit>", "passed": true, "licence": "MIT", "file": "LICENSE", "similarity": 1 }
+    "license": { "tool": "App Kit license check", "version": "<App Kit commit>", "passed": true, "license": "MIT", "file": "LICENSE", "similarity": 1 }
   },
-  "bom": "sbom.spdx.json"
+  "sbom": "sbom.spdx.json"
 }
 ```
 
@@ -194,7 +194,7 @@ gh attestation verify cirro-app.json --repo <owner>/<repository> \
 gh api repos/CirroBio/Cirro-app-kit/compare/<commit>...main --jq .status
 ```
 
-Then check each file it lists: its `files` maps each path in the release to its SHA-256. `node tools/publish_release.mjs verify --site <folder>` does this for a copy of the whole site. Its `release.scans` holds the scan results, and `release.bom` names the bill of materials, which OSV-Scanner can check for advisories published since:
+Then check each file it lists: its `files` maps each path in the release to its SHA-256. `node tools/publish_release.mjs verify --site <folder>` does this for a copy of the whole site. Its `release.scans` holds the scan results, and `release.sbom` names the bill of materials, which OSV-Scanner can check for advisories published since:
 
 ```bash
 curl -sO https://<owner>.github.io/<repository>/releases/v1.4.0/sbom.spdx.json
@@ -239,7 +239,7 @@ Format 1, written by `tools/publish_release.mjs` and read by the gallery and the
 | --- | --- |
 | `.nojekyll` | Tells GitHub Pages to serve every file as it is |
 | `versions.json` | `{ "format": 1, "releases": [ { "tag", "path", "published", "commit", "repository" } ] }`, newest first |
-| `releases/<tag>/cirro-app.json` | The build's own `cirro-app.json`, plus `files` (path → SHA-256 of every other file) and `release` (`tag`, `published`, `commit`, `repository`, `scans`, `bom`) |
+| `releases/<tag>/cirro-app.json` | The build's own `cirro-app.json`, plus `files` (path → SHA-256 of every other file) and `release` (`tag`, `published`, `commit`, `repository`, `scans`, `sbom`) |
 | `releases/<tag>/sbom.spdx.json` | The release's bill of materials, listed in `files`. A build can't have a file of this name |
 | `releases/<tag>/…` | The build, unchanged |
 

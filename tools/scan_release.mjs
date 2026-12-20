@@ -14,7 +14,7 @@
 //   secrets        Gitleaks on the source
 //   code           CodeQL on the source (javascript-typescript, no build): fails on a high or
 //                  critical security alert
-//   licence        the source's licence file must match an open-source licence's text
+//   license        the source's licence file must match an open-source licence's text
 //
 // Each tool runs in a container image pinned by digest (CodeQL from a bundle pinned by sha256),
 // with the source and build mounted read-only. None of them runs anything from the app: no npm
@@ -106,8 +106,8 @@ export function detectLicences(dir) {
 export function checkLicence(dir, kitCommit) {
   const found = detectLicences(dir);
   const open = found.find((f) => f.similarity >= MIN_SIMILARITY && OPEN_SOURCE.includes(f.id));
-  const scan = { tool: "App Kit licence check", version: kitCommit, passed: Boolean(open) };
-  if (open) Object.assign(scan, { licence: open.id, file: open.file, similarity: Number(open.similarity.toFixed(3)) });
+  const scan = { tool: "App Kit license check", version: kitCommit, passed: Boolean(open) };
+  if (open) Object.assign(scan, { license: open.id, file: open.file, similarity: Number(open.similarity.toFixed(3)) });
   const problems = open ? [] : found.length
     ? found.map((f) => `${f.file}: not an open-source licence (closest: ${f.id}, ${f.similarity.toFixed(2)} similar; at least ${MIN_SIMILARITY} to an open-source licence is needed).`)
     : ["No licence file (LICENSE, LICENCE, COPYING or UNLICENSE) at the top of the repository."];
@@ -270,7 +270,7 @@ export async function scanRelease({ source, build, out, name, version, kitCommit
       dependencies: readOsv(JSON.parse(runOsv(source, config))),
       secrets: readGitleaks(JSON.parse(runGitleaks(source, config))),
       code: readCodeql(JSON.parse(await runCodeql(source, work))),
-      licence: checkLicence(source, kitCommit),
+      license: checkLicence(source, kitCommit),
     };
     const bom = runSyft(source, config, name, version);
     JSON.parse(bom);

@@ -20,10 +20,10 @@ test("accepts an open-source licence however it is laid out, with its own copyri
   const { scan, problems } = checkLicence(repository({ "LICENSE.md": `# ${mit}` }), "abc123");
   assert.deepEqual(problems, []);
   assert.equal(scan.passed, true);
-  assert.equal(scan.licence, "MIT");
+  assert.equal(scan.license, "MIT");
   assert.equal(scan.file, "LICENSE.md");
   assert.equal(scan.version, "abc123");
-  assert.equal(checkLicence(repository({ COPYING: licenceText("GPL-3.0-only") }), "x").scan.licence, "GPL-3.0-only");
+  assert.equal(checkLicence(repository({ COPYING: licenceText("GPL-3.0-only") }), "x").scan.license, "GPL-3.0-only");
 });
 
 test("refuses no licence, other text, and source-available licences close to an open one", () => {
