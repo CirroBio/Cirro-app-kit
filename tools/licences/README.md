@@ -7,7 +7,8 @@ BSD-2-Clause, BSD-3-Clause, BSL-1.0, EPL-2.0, GPL-2.0, GPL-3.0, ISC, LGPL-2.1, L
 MPL-2.0, Unlicense and Zlib.
 
 A licence file passes when its words, in order, are a template's: case, punctuation and layout
-don't count, and lines that are only a copyright notice are skipped. `<<beginOptional>>` parts may
+don't count, and lines that are only a copyright notice ("Copyright", "(c)" or "©", years, and a
+holder of at most 12 words) are skipped. It may not have letters outside ASCII outside those lines. `<<beginOptional>>` parts may
 be left out. A `<<var>>` part matches the alternatives its `match` pattern lists, except that a
 pattern allowing any text matches at most a few words, none of them a word such as "not", "only" or
 "sell" that could add a condition. `scan_release.mjs` stops on a pattern it doesn't know, so a new

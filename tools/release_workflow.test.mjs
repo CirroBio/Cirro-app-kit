@@ -44,11 +44,19 @@ test("only the publish job can sign", () => {
 });
 
 // The publish job scans the repository and the packages its lockfile names; the build can only be
-// made from those when installing runs no package's scripts and the build has no network.
-test("the build job installs without scripts and builds with no network", () => {
-  const build = jobLines("build").join("\n").replace(/\\\n\s*/g, "");
-  assert.match(build, /npm ci --ignore-scripts /);
-  assert.doesNotMatch(build.replace(/npm ci --ignore-scripts /, ""), /npm (ci|install|i) /);
-  assert.match(build, /docker run --rm --network none [^\n]*"\$BUILD_IMAGE" bash -c "\$BUILD_COMMAND"/);
+// made from those when installing reads no configuration from the repository and runs no
+// package's scripts, and the build has no network. The build gets a read-only copy of the
+// repository without .git, and only its output folder is used afterwards.
+test("the build job installs without scripts and builds with no network, from a read-only copy", () => {
+  const build = jobLines("build").filter((line) => !/^\s*#/.test(line)).join("\n").replace(/\\\n\s*/g, "");
+  assert.match(build, /tar -C app --exclude=\.\/\.git -cf - \. \| tar -C build-src -xf -/);
+  assert.match(build, /rm -f build-src\/\.npmrc/);
+  assert.match(build, /npm ci --ignore-scripts --no-audit --no-fund --registry=https:\/\/registry\.npmjs\.org\/ --replace-registry-host=never --userconfig="\$RUNNER_TEMP\/empty\.npmrc"/);
+  assert.equal(build.match(/npm (ci|install|i) /g).length, 1);
+  assert.match(build, /docker run --rm --network none [^\n]*-v "\$PWD\/build-src:\/src:ro" -v "\$PWD\/build-out:\/out" "\$BUILD_IMAGE"/);
   assert.equal(build.match(/BUILD_IMAGE: (\S+)/)[1], TOOLS.codeql.image);
+  // After the build, only build-out/ is read.
+  const after = build.slice(build.indexOf("- name: Refuse symbolic links in the build"));
+  assert.doesNotMatch(after.replace(/kit\/tools\/scan\.py app\b/, ""), /build-src|\bapp\//);
+  assert.match(after, /path: build-out\n/);
 });

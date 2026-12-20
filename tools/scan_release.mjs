@@ -10,13 +10,14 @@
 //
 //   malware        ClamAV on the build, with a database updated just before
 //   dependencies   package-lock.json: every package must come from the public npm registry with
-//                  the registry's integrity, and OSV-Scanner fails on a high or critical advisory,
+//                  exactly the registry's integrity, and OSV-Scanner fails on a high or critical advisory,
 //                  or a malicious-package report, for any package in it, dev dependencies too
 //   secrets        Gitleaks on the source and on the build
 //   code           CodeQL on the source (javascript-typescript, no build): fails on a high or
-//                  critical security alert, and when a code file wasn't analysed
-//   license        every licence file at the top of the source must be an open-source licence's
-//                  text, word for word apart from copyright lines
+//                  critical security alert, and when a code file wasn't analysed or can't be
+//   license        every file at the top of the source whose name says it may hold licence terms
+//                  must be an open-source licence's text, word for word apart from copyright
+//                  notices, and package.json's "license" must name it
 //
 // Each tool runs in a container image pinned by digest (CodeQL from a bundle pinned by sha256),
 // with the source and build mounted read-only, and with no network apart from ClamAV's update and
@@ -54,8 +55,11 @@ const CODEQL_QUERIES = "/codeql/qlpacks/codeql/javascript-queries/";
 // The licences accepted as open source, each matched against its SPDX template.
 const OPEN_SOURCE = ["0BSD", "AGPL-3.0-only", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "EPL-2.0", "GPL-2.0-only", "GPL-3.0-only", "ISC", "LGPL-2.1-only", "LGPL-3.0-only", "MIT", "MPL-2.0", "Unlicense", "Zlib"];
 const LICENCES = join(dirname(fileURLToPath(import.meta.url)), "licences");
-// Every file at the top of the repository whose name says it is a licence must match one.
-const LICENCE_FILE = /licen[cs]e|copying/i;
+// Every file at the top of the repository whose name says it may hold licence terms must be one of
+// them, word for word. A NOTICE file, which Apache-2.0 asks to be kept with the code, may instead
+// hold attribution lines.
+const LICENCE_FILE = /licen|copying|notice|patent|eula|terms/i;
+const NOTICE_FILE = /notice/i;
 
 export const BOM = "sbom.spdx.json";
 const LOCKFILE = "package-lock.json";
@@ -70,14 +74,30 @@ class Refusal extends Error {}
 
 // The licence check compares word sequences: case, punctuation, layout and the spelling "licence"
 // don't count, and nothing else may differ from an SPDX template, apart from three things. Lines
-// that are only a copyright notice are skipped. A template's variable parts (see
+// that are only a copyright notice (see COPYRIGHT_NOTICE) are skipped. A template's variable parts (see
 // https://spdx.github.io/spdx-spec/v2.3/license-matching-guidelines-and-templates/) match the
 // alternatives they list; where one allows any text, such as the holder named in a disclaimer, it
 // matches at most a few words, none of them a word that could add a condition. And the heading
 // "END OF TERMS AND CONDITIONS", which some copies of a licence have and others don't, is ignored.
 const CONDITION_WORDS = new Set(["not", "no", "never", "except", "unless", "only", "may", "must", "shall", "provided", "without", "use", "sell", "resale", "commercial", "permission", "permitted", "forbid", "forbids", "prohibit", "prohibits", "prohibited"]);
-const COPYRIGHT_LINE = /^[^a-z0-9©]*(copyright\s*(\(c\)|©)|copyright\s+[[<{]?(\d|yyyy|year)|(\(c\)|©)\s*[[<{]?(\d|yyyy|year))/i;
-const isCopyrightLine = (line) => COPYRIGHT_LINE.test(line) && !licenceWords(line).some((w) => CONDITION_WORDS.has(w));
+// Words that a copyright notice's holder can't contain, on top of CONDITION_WORDS.
+const NOT_A_HOLDER = new Set(["requires", "require", "required", "paid", "payment", "fee", "fees", "agreement", "reserved", "restricted", "restriction", "license", "licensed", "terms"]);
+// A copyright notice and nothing else: "Copyright", "(c)" or "©", years, a holder of at most 12
+// words in one sentence, and an optional "All rights reserved". It must have "(c)", "©" or a year,
+// so a wrapped line of a licence that starts with "copyright notice" isn't taken for one.
+const YEARS = String.raw`(?:\d{4}(?:\s*[-–]\s*(?:\d{4}|present))?(?:\s*,\s*\d{4}(?:\s*[-–]\s*\d{4})?)*|\[yyyy\]|<year>)`;
+const COPYRIGHT_NOTICE = new RegExp(String.raw`^\s*(?:copyright\s*(?:\(c\)|©)\s*(?:${YEARS},?(?:\s+|$))?|(?:copyright\s+)?(?:\(c\)|©)?\s*${YEARS},?(?:\s+|$)|(?:\(c\)|©)\s*)(.*?)\.?(?:\s+all rights reserved\.?)?\s*$`, "i");
+const ABBREVIATION = /\b(inc|ltd|co|corp|llc|jr|sr|st|bros|e\.v|b\.v|s\.a)\./gi;
+function isCopyrightNotice(line) {
+  const holder = line.match(COPYRIGHT_NOTICE)?.[1];
+  if (holder === undefined || !/^[\p{L}\p{N}\s,&'’@<>()[\]\/:+._-]*$/u.test(holder)) return false;
+  if (/[.;:!?]\s+\S/.test(holder.replace(ABBREVIATION, "$1"))) return false;
+  const words = licenceWords(holder);
+  return words.length <= 12 && !words.some((w) => CONDITION_WORDS.has(w) || NOT_A_HOLDER.has(w));
+}
+// The templates' own copyright lines, such as GPL-2.0's "Copyright (C) <year> <name of author>",
+// which are optional when matching.
+const TEMPLATE_COPYRIGHT_LINE = /^[^a-z0-9©]*(copyright\s*(\(c\)|©)|copyright\s+[[<{]?(\d|yyyy|year)|(\(c\)|©)\s*[[<{]?(\d|yyyy|year))/i;
 
 function licenceWords(text) {
   return text.normalize("NFKC").toLowerCase().replace(/licence/g, "license").replace(/https/g, "http").split(/[^a-z0-9]+/).filter(Boolean);
@@ -140,7 +160,7 @@ function variable(name, match) {
 function parseTemplate(template) {
   const stack = [[]];
   // The template's own copyright lines are optional, as a copy's are skipped.
-  const lines = template.split("\n").map((l) => (isCopyrightLine(l) ? `<<beginOptional>>${l}<<endOptional>>` : l));
+  const lines = template.split("\n").map((l) => (TEMPLATE_COPYRIGHT_LINE.test(l) ? `<<beginOptional>>${l}<<endOptional>>` : l));
   for (const part of lines.join("\n").split(/(<<beginOptional>>|<<endOptional>>|<<var;.*?">>)/)) {
     if (part === "<<beginOptional>>") stack.push([]);
     else if (part === "<<endOptional>>") stack.at(-2).push({ alt: [stack.pop(), []] });
@@ -156,7 +176,7 @@ function parseTemplate(template) {
 }
 
 function licenceTokens(text) {
-  const kept = text.split("\n").filter((l) => !isCopyrightLine(l)).join("\n");
+  const kept = text.split("\n").filter((l) => !isCopyrightNotice(l)).join("\n");
   return withoutEndOfTerms(words(kept)).map((n) => n.word);
 }
 
@@ -193,8 +213,20 @@ function licenceTemplates() {
   return templates;
 }
 
+// Letters outside ASCII, outside copyright notices: small capitals and other look-alikes aren't
+// letters to the word comparison, so a sentence written in them would be invisible to it.
+const hasForeignLetters = (text) => /[^\x00-\x7f]/.test(text.split("\n").filter((l) => !isCopyrightNotice(l)).join("\n").replace(/[^\p{L}\p{N}\p{M}]/gu, ""));
+
+// package.json's "license": one SPDX id, or several joined by OR, optionally in parentheses.
+function declaredLicences(source) {
+  const path = join(source, "package.json");
+  const declared = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")).license : undefined;
+  return typeof declared === "string" ? declared.replace(/^\((.*)\)$/, "$1").split(/\s+OR\s+/).map((id) => id.trim()) : [];
+}
+
 export function checkLicence(dir, kitCommit) {
   const files = {};
+  const notices = [];
   const problems = [];
   for (const name of readdirSync(dir).sort()) {
     if (!LICENCE_FILE.test(name)) continue;
@@ -203,12 +235,28 @@ export function checkLicence(dir, kitCommit) {
       problems.push(`${name}: a licence must be a file, not a folder or a symbolic link.`);
       continue;
     }
-    const tokens = licenceTokens(readFileSync(path, "utf8"));
+    const text = readFileSync(path, "utf8");
+    if (hasForeignLetters(text)) {
+      problems.push(`${name}: has letters outside ASCII, which the licence check can't compare.`);
+      continue;
+    }
+    const tokens = licenceTokens(text);
     const match = licenceTemplates().find((t) => matchesTemplate(t.nodes, tokens));
     if (match) files[name] = match.id;
-    else problems.push(`${name}: not the text of an accepted open-source licence (${OPEN_SOURCE.join(", ")}), word for word, apart from copyright lines.`);
+    else if (NOTICE_FILE.test(name)) notices.push({ name, text });
+    else problems.push(`${name}: not the text of an accepted open-source licence (${OPEN_SOURCE.join(", ")}), word for word, apart from copyright notices.`);
   }
-  if (Object.keys(files).length === 0 && problems.length === 0) problems.push("No licence file (such as LICENSE, LICENCE or COPYING) at the top of the repository.");
+  const ids = [...new Set(Object.values(files))].sort();
+  for (const { name, text } of notices) {
+    if (!ids.includes("Apache-2.0")) problems.push(`${name}: a NOTICE file is kept only with an Apache-2.0 licence; it isn't a licence text either.`);
+    else if (licenceWords(text).some((w) => CONDITION_WORDS.has(w) || NOT_A_HOLDER.has(w))) problems.push(`${name}: a NOTICE file holds attribution only, without words such as "not", "only" or "requires".`);
+    else files[name] = "NOTICE";
+  }
+  if (ids.length === 0 && problems.length === 0) problems.push("No licence file (such as LICENSE, LICENCE or COPYING) at the top of the repository.");
+  const declared = declaredLicences(dir);
+  if (ids.length && declared.sort().join() !== ids.join()) {
+    problems.push(`package.json's "license" must be ${ids.length === 1 ? `"${ids[0]}"` : `"(${ids.join(" OR ")})"`}, the licence${ids.length === 1 ? "" : "s"} found, not ${declared.length ? `"${declared.join(" OR ")}"` : "missing"}.`);
+  }
   return { scan: { tool: "App Kit license check", version: kitCommit, on: ["source"], passed: problems.length === 0, files }, problems };
 }
 
@@ -227,18 +275,26 @@ export function readClamav(text) {
   };
 }
 
-// The registry's own record of a package version: its integrity, or for an old package only its
-// sha1 as hex.
-async function registryDist(name, version) {
+// The registry's manifest of a package version: its dist (integrity, or for an old package only
+// its sha1 as hex) and its bundleDependencies.
+async function registryManifest(name, version) {
   const response = await fetch(`${REGISTRY}${name.replace("/", "%2f")}/${encodeURIComponent(version)}`);
   if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
-  return (await response.json()).dist ?? {};
+  return response.json();
 }
 
+// The lockfile path of the package an installed package sits inside: "node_modules/a" for
+// "node_modules/a/node_modules/b", and "" (the app itself) for "node_modules/a".
+const parentPath = (path) => path.slice(0, Math.max(0, path.lastIndexOf("/node_modules/")));
+const installedName = (path) => path.slice(path.lastIndexOf("node_modules/") + "node_modules/".length);
+
 // Ties every package the build installs to the package OSV-Scanner checks under its name and
-// version: each comes from the public npm registry at the address for that name and version, with
-// the integrity the registry gives it, so npm ci can install nothing else in its place.
-export async function checkLockfile(source, lookup = registryDist) {
+// version. Each comes from the public npm registry at the address for that name and version, with
+// exactly the integrity the registry gives it: npm accepts a tarball matching any one of several
+// hashes, so a second hash would let another tarball in. A package bundled inside another
+// (inBundle) has no address or integrity of its own, and must sit in a package from the registry
+// whose own manifest bundles it, so it can only come out of that package's tarball.
+export async function checkLockfile(source, lookup = registryManifest) {
   const problems = [];
   for (const other of OTHER_LOCKFILES) {
     if (existsSync(join(source, other))) problems.push(`${other}: only package-lock.json is read by the scans; remove ${other}.`);
@@ -247,33 +303,54 @@ export async function checkLockfile(source, lookup = registryDist) {
   if (!(lock.lockfileVersion >= 2) || typeof lock.packages !== "object") {
     return { problems: [...problems, `${LOCKFILE} is lockfileVersion ${lock.lockfileVersion}; run npm install with npm 7 or later to write version 2 or 3.`], packages: 0 };
   }
-  const wanted = new Map();
+  const registryPaths = new Map(); // lockfile path -> name@version, for packages from the registry
+  const bundled = [];
   for (const [path, entry] of Object.entries(lock.packages)) {
     if (path === "") continue;
     if (entry.link) { problems.push(`${path}: a link to a folder (a workspace or file: dependency), not a package from the registry.`); continue; }
-    if (entry.inBundle) continue; // inside its parent's tarball, which is checked
-    const name = entry.name ?? path.slice(path.lastIndexOf("node_modules/") + "node_modules/".length);
+    if (entry.inBundle) {
+      if (entry.resolved !== undefined || entry.integrity !== undefined) { problems.push(`${path}: bundled in another package, but has its own resolved or integrity, so npm would download it.`); continue; }
+      let top = path;
+      while (lock.packages[parentPath(top)]?.inBundle) top = parentPath(top);
+      bundled.push({ path, bundler: parentPath(top), name: installedName(top) });
+      continue;
+    }
+    const name = entry.name ?? installedName(path);
     const expected = `${REGISTRY}${name}/-/${name.split("/").pop()}-${entry.version}.tgz`;
     if (entry.resolved !== expected) { problems.push(`${path}: resolved from ${entry.resolved ?? "nowhere"}, not ${expected}.`); continue; }
-    if (typeof entry.integrity !== "string") { problems.push(`${path}: has no integrity.`); continue; }
-    wanted.set(`${name}@${entry.version}`, { path, name, version: entry.version, integrity: entry.integrity.split(/\s+/) });
+    if (typeof entry.integrity !== "string" || /\s/.test(entry.integrity)) { problems.push(`${path}: its integrity must be one hash.`); continue; }
+    registryPaths.set(path, { name, version: entry.version, integrity: entry.integrity });
   }
-  const queue = [...wanted.values()];
+
+  const manifests = new Map(); // name@version -> the registry's manifest, once its integrity matched
+  const unique = new Map([...registryPaths.entries()].map(([path, p]) => [`${p.name}@${p.version}`, { path, ...p }]));
+  const queue = [...unique.entries()];
   const worker = async () => {
-    for (let p = queue.shift(); p; p = queue.shift()) {
-      let dist;
+    for (let next = queue.shift(); next; next = queue.shift()) {
+      const [id, p] = next;
+      let manifest;
       try {
-        dist = await lookup(p.name, p.version);
+        manifest = await lookup(p.name, p.version);
       } catch (e) {
-        problems.push(`${p.path}: ${p.name}@${p.version} couldn't be looked up on the registry (${e.message}).`);
+        problems.push(`${p.path}: ${id} couldn't be looked up on the registry (${e.message}).`);
         continue;
       }
+      const dist = manifest.dist ?? {};
       const registry = dist.integrity ?? (dist.shasum && `sha1-${Buffer.from(dist.shasum, "hex").toString("base64")}`);
-      if (!registry || !p.integrity.includes(registry)) problems.push(`${p.path}: its integrity isn't the registry's for ${p.name}@${p.version}.`);
+      if (registry && p.integrity === registry) manifests.set(id, manifest);
+      else problems.push(`${p.path}: its integrity isn't the registry's for ${id}.`);
     }
   };
   await Promise.all(Array.from({ length: 16 }, worker));
-  return { problems: problems.sort(), packages: wanted.size };
+
+  for (const b of bundled) {
+    const bundler = registryPaths.get(b.bundler);
+    const manifest = bundler && manifests.get(`${bundler.name}@${bundler.version}`);
+    const list = manifest && (manifest.bundleDependencies ?? manifest.bundledDependencies);
+    const names = list === true ? Object.keys(manifest.dependencies ?? {}) : Array.isArray(list) ? list : [];
+    if (!names.includes(b.name)) problems.push(`${b.path}: marked as bundled, but ${b.bundler ? `${b.bundler} doesn't bundle ${b.name} in the registry's manifest` : "the app itself bundles nothing"}.`);
+  }
+  return { problems: problems.sort(), packages: unique.size };
 }
 
 const noSeverities = () => ({ critical: 0, high: 0, lower: 0, unknown: 0 });
@@ -325,27 +402,33 @@ export function readGitleaks(findings) {
   return { scan: { ...TOOLS.gitleaks, on: Object.keys(findings), passed: problems.length === 0, found }, problems };
 }
 
-// The files CodeQL's JavaScript extractor reads, by extension, outside node_modules (which npm ci
-// replaces) and .git.
-const CODE_FILE = /\.(c|m)?(j|t)sx?$|\.vue$|\.html?$/i;
+// The files CodeQL's JavaScript extractor reads, by extension, and code it can't read at all.
+// CodeQL also skips node_modules and bower_components folders, so the source may have neither,
+// apart from the top-level node_modules, which npm ci replaces.
+const CODE_FILE = /\.([cm]?jsx?|es6?|[cm]?ts|tsx|vue|html?|xhtml|ejs|hbs|njk)$/i;
+const UNSUPPORTED_CODE_FILE = /\.(svelte|astro|coffee|litcoffee|handlebars|pug|jade|mdx|marko|erb|liquid|jsm|elm)$/i;
 
-export function codeFiles(dir, prefix = "") {
-  const found = [];
-  for (const entry of readdirSync(join(dir, prefix), { withFileTypes: true })) {
+export function sourceFiles(dir, prefix = "", found = { code: [], unsupported: [], vendored: [] }) {
+  for (const entry of readdirSync(join(dir, prefix), { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
     const path = prefix ? `${prefix}/${entry.name}` : entry.name;
-    if (entry.isDirectory() && entry.name !== "node_modules" && entry.name !== ".git") found.push(...codeFiles(dir, path));
-    else if (entry.isFile() && CODE_FILE.test(entry.name)) found.push(path);
+    if (entry.isDirectory()) {
+      if (entry.name === ".git" || path === "node_modules") continue;
+      if (entry.name === "node_modules" || entry.name === "bower_components") found.vendored.push(path);
+      else sourceFiles(dir, path, found);
+    } else if (entry.isFile() && CODE_FILE.test(entry.name)) found.code.push(path);
+    else if (entry.isFile() && UNSUPPORTED_CODE_FILE.test(entry.name)) found.unsupported.push(path);
   }
-  return found.sort();
+  return found;
 }
 
 // CodeQL's SARIF, the queries the suite resolved to, and the source's code files. A result is a
 // security alert when its rule has a security-severity, which GitHub rates critical from 9.0 and
 // high from 7.0. Results are counted whether or not the source marks them suppressed. The scan
-// also fails when a query came from anywhere but the bundle, when a file failed to extract, or
-// when a code file wasn't extracted at all (CodeQL skips minified files, for one), since then
-// no alerts would mean nothing was checked.
-export function readCodeql(sarif, queries, files) {
+// also fails when a query came from anywhere but the bundle, when a file failed to extract, when a
+// code file wasn't extracted at all (CodeQL skips minified files, for one), or when the source has
+// code CodeQL can't read or a folder of packages it skips, since then no alerts would mean
+// nothing was checked.
+export function readCodeql(sarif, queries, { code: files, unsupported, vendored }) {
   const alerts = { critical: 0, high: 0, lower: 0 };
   let other = 0;
   const problems = [];
@@ -380,6 +463,8 @@ export function readCodeql(sarif, queries, files) {
   }
   const skipped = files.filter((f) => !extracted.has(f));
   for (const f of skipped) problems.push(`${f}: CodeQL didn't analyse it.`);
+  for (const f of unsupported) problems.push(`${f}: an unsupported code file, which CodeQL can't analyse.`);
+  for (const f of vendored) problems.push(`${f}: a folder of installed packages in the source, which CodeQL skips.`);
   if (files.length === 0) problems.push("The source has no JavaScript or TypeScript for CodeQL to analyse.");
   const { tool, version, bundle, sha256, suite } = TOOLS.codeql;
   return {
@@ -476,7 +561,7 @@ export async function scanRelease({ source, build, out, name, version, kitCommit
       malware: readClamav(runClamav(build, work)),
       dependencies,
       secrets: readGitleaks({ source: JSON.parse(runGitleaks(source, config)), build: JSON.parse(runGitleaks(build, config)) }),
-      code: readCodeql(codeql.sarif, codeql.queries, codeFiles(source)),
+      code: readCodeql(codeql.sarif, codeql.queries, sourceFiles(source)),
       license: checkLicence(source, kitCommit),
     };
     const bom = runSyft(source, config, name, version);

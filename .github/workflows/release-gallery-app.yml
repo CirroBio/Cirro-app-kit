@@ -4,11 +4,11 @@ name: release gallery app
 # v<semver> is pushed. See docs/publishing-gallery-apps.md, and templates/gallery-app/ for the
 # caller.
 #
-#   build    npm ci without install scripts, then the build with no network, so the build can
-#            only be made from the repository and the packages its lockfile names; then early
-#            runs of scan.py and the cirro-app.json checks. Runs the app's own code, which could
-#            change the App Kit's files in this job, so it gets a read-only token and its checks
-#            only save time.
+#   build    npm ci without install scripts, then the build in a container with no network and a
+#            read-only copy of the repository, so the build can only be made from the repository
+#            and the packages its lockfile names; then early runs of scan.py and the cirro-app.json
+#            checks. The build runs the app's own code, so the job gets a read-only token and its
+#            checks only save time.
 #   publish  runs only App Kit code: checks again, runs the scans (malware, dependencies, secrets,
 #            code, licence) and writes a bill of materials, adds the build to the gh-pages branch
 #            as <site-folder>/releases/<tag>/, with every file's sha256 and the scan results in its
@@ -100,25 +100,42 @@ jobs:
           cache: npm
           cache-dependency-path: app/package-lock.json
 
-      # Install scripts are off, so installing runs no code from the packages. The publish job checks
-      # that each package in the lockfile is the registry's, with the registry's integrity.
+      # The build works on a copy of the repository without .git, which no later step reads, and
+      # writes only to build-out/. The checkout in app/ is never given to the build, so nothing the
+      # build does can reach a later step through it, such as the git settings checkout's own
+      # clean-up step reads. The copy's .npmrc is removed so npm ci uses only the settings below.
+      - name: Copy the repository for the build
+        run: |
+          mkdir build-src build-out
+          tar -C app --exclude=./.git -cf - . | tar -C build-src -xf -
+          rm -f build-src/.npmrc
+
+      # Install scripts are off, so installing runs no code from the packages. Every package comes
+      # from the address the lockfile gives, which the publish job checks is the registry's, with
+      # the registry's integrity, and no configuration from the repository is read.
       - name: Install
-        working-directory: app
-        run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: build-src
+        run: |
+          : > "$RUNNER_TEMP/empty.npmrc"
+          npm ci --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ \
+            --replace-registry-host=never --userconfig="$RUNNER_TEMP/empty.npmrc"
 
       # With no network, the build is made only from the repository and the installed packages,
-      # which are what the publish job scans. The image is the one scan_release.mjs runs CodeQL in.
+      # which are what the publish job scans. The copy is mounted read-only: the container copies
+      # it into its own file system, builds there, and copies only the build folder out to
+      # build-out/. The image is the one scan_release.mjs runs CodeQL in.
       - name: Build
         env:
           BUILD_IMAGE: docker.io/library/node@sha256:3f85f6ebae3420802287ac84c5d8f12390b5b594d1348c23940151ea59a2e3e6
         run: |
           docker run --rm --network none --platform linux/amd64 --user "$(id -u):$(id -g)" -e HOME=/tmp \
-            -v "$PWD/app:/app" -w /app "$BUILD_IMAGE" bash -c "$BUILD_COMMAND"
+            -e BUILD_COMMAND -e BUILD_FOLDER -v "$PWD/build-src:/src:ro" -v "$PWD/build-out:/out" "$BUILD_IMAGE" \
+            bash -c 'mkdir /tmp/app && cp -a /src/. /tmp/app/ && cd /tmp/app && bash -c "$BUILD_COMMAND" && cp -a "$BUILD_FOLDER/." /out/'
 
       # The upload follows symbolic links, so one in the build could upload a file from the runner.
       - name: Refuse symbolic links in the build
         run: |
-          links=$(find "app/$BUILD_FOLDER" -type l)
+          links=$(find build-out -type l)
           if [[ -n "$links" ]]; then
             echo "The build has symbolic links, which a release can't hold."
             exit 1
@@ -128,15 +145,15 @@ jobs:
       - name: Scan
         run: |
           python3 kit/tools/scan.py app
-          python3 kit/tools/scan.py "app/$BUILD_FOLDER"
+          python3 kit/tools/scan.py build-out
 
       - name: Check cirro-app.json
-        run: node kit/tools/check_gallery_app.mjs "app/$BUILD_FOLDER"
+        run: node kit/tools/check_gallery_app.mjs build-out
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: gallery-build
-          path: app/${{ inputs.build-folder }}
+          path: build-out
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 1
