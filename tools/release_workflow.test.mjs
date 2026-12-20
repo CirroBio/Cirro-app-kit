@@ -56,7 +56,27 @@ test("the build job installs without scripts and builds with no network, from a 
   assert.match(build, /docker run --rm --network none [^\n]*-v "\$PWD\/build-src:\/src:ro" -v "\$PWD\/build-out:\/out" "\$BUILD_IMAGE"/);
   assert.equal(build.match(/BUILD_IMAGE: (\S+)/)[1], TOOLS.codeql.image);
   // After the build, only build-out/ is read.
-  const after = build.slice(build.indexOf("- name: Refuse symbolic links in the build"));
+  const after = build.slice(build.indexOf("- name: Refuse symbolic links and special files in the build"));
   assert.doesNotMatch(after.replace(/kit\/tools\/scan\.py app\b/, ""), /build-src|\bapp\//);
   assert.match(after, /path: build-out\n/);
+});
+
+// npm ci follows symbolic links, so one in the repository could make it write or delete outside
+// the copy. The upload follows them too, and a FIFO could hang a step.
+test("the build job refuses links and special files in the copy before installing, and in the build", () => {
+  const build = jobLines("build").filter((line) => !/^\s*#/.test(line)).join("\n");
+  const check = build.indexOf('odd=$(find build-src ! -type f ! -type d)');
+  assert.notEqual(check, -1);
+  assert.ok(check < build.indexOf("npm ci "), "checked before npm ci");
+  assert.match(build, /odd=\$\(find build-out ! -type f ! -type d\)\n\s*if \[\[ -n "\$odd" \]\]; then\n[^\n]*\n\s*exit 1/);
+  assert.ok(build.indexOf("find build-out") < build.indexOf("uses: actions/upload-artifact"));
+});
+
+// The repository's Actions cache is written by its own workflows, on any branch, and restoring
+// it unpacks an archive anywhere on the runner.
+test("no job restores a cache", () => {
+  for (const job of ["build", "publish", "deploy"]) {
+    const lines = jobLines(job).filter((line) => !/^\s*#/.test(line)).join("\n");
+    assert.doesNotMatch(lines, /actions\/cache|^\s*cache(-dependency-path)?:/m, job);
+  }
 });

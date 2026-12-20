@@ -2,6 +2,7 @@
 // Running the tools themselves needs Docker; docs/publishing-gallery-apps.md says how. Run: node --test tools/
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -39,7 +40,7 @@ test("accepts each open-source licence's text, laid out any way, with its own co
   }
   const bsd = licenceText("BSD-3-Clause").replace("Neither the name of the copyright holder", "Neither the name of Example Lab");
   assert.equal(checkLicence(licensed("BSD-3-Clause", { LICENSE: bsd }), "x").scan.passed, true);
-  for (const notice of ["Copyright (c) 2019-2026 Example Lab, Inc. All rights reserved.", "Copyright 2026 Søren Ågård <soren@example.org>", "© 2024, 2026 The Example Authors."]) {
+  for (const notice of ["Copyright (c) 2019-2026 Example Lab, Inc. All rights reserved.", "Copyright 2026 Søren Ågård <soren@example.org>", "© 2024, 2026 The Example Authors.", "Copyright (c) 2026 Example Lab GmbH", "Copyright 2026 Example Lab, and contributors", "Copyright (c) 2009 The Go Authors. All rights reserved.", "Copyright (c) Meta Platforms, Inc. and affiliates.", "Copyright (C) 2026 Example Lab, Inc. <https://example.org/>"]) {
     assert.deepEqual(checkLicence(licensed("MIT", { LICENSE: mit.replace("Copyright (c) 2026 Example Lab", notice) }), "x").problems, [], notice);
   }
   const apache = checkLicence(licensed("Apache-2.0", { LICENSE: licenceText("Apache-2.0"), NOTICE: "Example Viewer\nCopyright 2026 Example Lab\n\nThis product includes software developed by Example Lab.\n" }), "x");
@@ -57,6 +58,10 @@ test("refuses a licence with a word added, and any licence file that isn't one",
   assert.equal(refused({ LICENSE: mit.replace("Example Lab", "Example Lab. Any redistribution requires a paid agreement with Example Lab, and all rights to deploy are reserved.") }).scan.passed, false);
   assert.equal(refused({ LICENSE: mit.replace("Copyright (c) 2026 Example Lab", "Copyright (c) 2026 Example Lab\nCopyright (c) 2026 Acme, whose resale terms apply") }).scan.passed, false);
   assert.equal(refused({ LICENSE: mit.replace("THE AUTHORS OR COPYRIGHT HOLDERS", "THE AUTHORS, WHO FORBID RESALE,") }).scan.passed, false);
+  // A holder followed by a comma and anything but a company suffix isn't a plain notice.
+  for (const holder of ["Acme, noncommercial academic research exclusively, redistribution forbidden", "Acme, for use on Tuesdays", "Acme (see below)", "Acme <a b>", "<free for hobbyists>", "[see TERMS]", "Acme <x>, Inc"]) {
+    assert.equal(refused({ LICENSE: mit.replace("Copyright (c) 2026 Example Lab", `Copyright (c) 2026 ${holder}`) }).scan.passed, false, holder);
+  }
   const commonsClause = "\n\"Commons Clause\" License Condition v1.0\n\nWithout limiting other conditions in the License, the grant of rights under the License will not include, and the License does not grant to you, the right to Sell the Software.\n";
   assert.equal(refused({ LICENSE: licenceText("Apache-2.0") + commonsClause }, "Apache-2.0").scan.passed, false);
   const beside = refused({ LICENSE: mit, "LICENSE.proprietary": "All rights reserved." });
@@ -71,11 +76,17 @@ test("refuses a sentence in look-alike letters, which the word comparison can't 
 });
 
 test("refuses terms in other files at the top of the repository, and a NOTICE outside Apache-2.0", () => {
-  for (const name of ["LICENSING.md", "NOTICE", "PATENTS", "EULA", "TERMS.txt"]) {
+  for (const name of ["LICENSING.md", "NOTICE", "PATENTS", "EULA", "TERMS.txt", "COPYRIGHT", "LEGAL.md"]) {
     const { scan, problems } = checkLicence(licensed("MIT", { LICENSE: mit, [name]: "Not for commercial use.\n" }), "x");
     assert.equal(scan.passed, false, name);
     assert.equal(problems.length, 1, name);
   }
+  // A COPYRIGHT file may hold only copyright notices.
+  const copyright = checkLicence(licensed("MIT", { LICENSE: mit, COPYRIGHT: "Copyright 2026 Acme.\n\nThis software is for evaluation; any commercial deployment requires a paid license from Acme.\n" }), "x");
+  assert.deepEqual(copyright.problems, ["COPYRIGHT: a COPYRIGHT file holds copyright notices only, one to a line."]);
+  const notices = checkLicence(licensed("MIT", { LICENSE: mit, COPYRIGHT: "Copyright 2026 Example Lab\nCopyright (c) 2025 Acme, Inc.\n" }), "x");
+  assert.deepEqual([notices.problems, notices.scan.files], [[], { COPYRIGHT: "COPYRIGHT", LICENSE: "MIT" }]);
+  assert.match(checkLicence(licensed("MIT", { COPYRIGHT: "Copyright 2026 Example Lab\n" }), "x").problems[0], /^No licence file/);
   const notice = checkLicence(licensed("Apache-2.0", { LICENSE: licenceText("Apache-2.0"), NOTICE: "This product may not be sold.\n" }), "x");
   assert.match(notice.problems[0], /^NOTICE: a NOTICE file holds attribution only/);
 });
@@ -158,6 +169,18 @@ test("refuses other lockfiles, and packages from anywhere but the registry or wi
   }
   assert.equal(problems.length, 10);
   assert.match((await checkLockfile(repository({ "package-lock.json": lockfile({}, { lockfileVersion: 1 }) }))).problems[0], /lockfileVersion 1/);
+});
+
+// npm ci installs a lockfile key as a path, following any symbolic link in it, so a key outside
+// node_modules/ could write anywhere a committed link points.
+test("refuses a lockfile key that isn't a path under node_modules", async () => {
+  const entry = fromRegistry("is-number", "7.0.0", "sha512-is-number");
+  const dir = repository({ "package-lock.json": lockfile({ "lib/node_modules/upload": entry, lib: entry, "node_modules/../x": entry, "node_modules/@scope/ok": fromRegistry("@scope/ok", "1.0.0", "sha512-@scope/ok") }) });
+  assert.deepEqual((await checkLockfile(dir, registry)).problems, [
+    "lib/node_modules/upload: not a path under node_modules, which is the only place npm ci may install a package from the registry.",
+    "lib: not a path under node_modules, which is the only place npm ci may install a package from the registry.",
+    "node_modules/../x: not a path under node_modules, which is the only place npm ci may install a package from the registry.",
+  ]);
 });
 
 test("refuses an integrity with a second hash, which npm would accept a tarball for", async () => {
@@ -254,29 +277,35 @@ test("fails on a high or critical CodeQL security alert, suppressed or not", () 
   assert.deepEqual(critical.problems, ["src/run.ts:2: js/code-injection (critical, 9.3)."]);
 });
 
-const sourceOf = (code, unsupported = [], vendored = []) => ({ code, unsupported, vendored });
+const sourceOf = (code, unsupported = [], vendored = [], odd = []) => ({ code, unsupported, vendored, odd });
 
 test("fails CodeQL when a file wasn't analysed, there was no code, or a query came from elsewhere", () => {
   const broken = { descriptor: { id: "js/diagnostics/extraction-errors" }, level: "error", message: { text: "Extraction failed" }, locations: [{ physicalLocation: { artifactLocation: { uri: "src/broken.ts" } } }] };
-  const { problems } = readCodeql(sarif([], [...extracted("src/run.ts", "src/broken.ts"), broken]), [QUERY], sourceOf(["public/x.min.js", "src/broken.ts", "src/run.ts"], ["src/App.svelte"], ["vendor/node_modules"]));
+  const { problems } = readCodeql(sarif([], [...extracted("src/run.ts", "src/broken.ts"), broken]), [QUERY], sourceOf(["public/x.min.js", "src/broken.ts", "src/run.ts"], ["src/App.svelte"], ["vendor/node_modules"], ["src/x.js"]));
   assert.deepEqual(problems, [
     "src/broken.ts: CodeQL couldn't extract it: Extraction failed",
     "public/x.min.js: CodeQL didn't analyse it.",
     "src/App.svelte: an unsupported code file, which CodeQL can't analyse.",
+    "src/x.js: a symbolic link or special file, which CodeQL doesn't follow.",
     "vendor/node_modules: a folder of installed packages in the source, which CodeQL skips.",
   ]);
   assert.match(readCodeql(sarif([], []), [QUERY], sourceOf([])).problems[0], /no JavaScript or TypeScript/);
   assert.match(readCodeql(sarif([]), ["/src/fake/X.ql"], sourceOf(["src/run.ts"])).problems[0], /outside the CodeQL bundle/);
 });
 
-test("lists the source's code files, code CodeQL can't read, and installed packages", () => {
+test("lists the source's code files, code CodeQL can't read, installed packages, and links", () => {
   const dir = repository({
     "index.html": "", "src/a.tsx": "", "src/b.css": "", "src/c.ejs": "", "src/d.svelte": "", "src/e.coffee": "", "public/v.min.js": "",
-    "node_modules/x/i.js": "", "lib/node_modules/y/i.js": "", "bower_components/z/i.js": "", ".git/hooks/h.js": "",
+    "public/f.wasm": "", "node_modules/x/i.js": "", "node_modules/x/m.wasm": "", "lib/node_modules/y/i.js": "", "bower_components/z/i.js": "",
+    ".git/hooks/h.js": "", "outside/evil.js": "",
   });
+  symlinkSync("../outside/evil.js", join(dir, "src/x.js"));
+  symlinkSync("../outside", join(dir, "src/lib"));
+  execFileSync("mkfifo", [join(dir, "src/pipe")]);
   assert.deepEqual(sourceFiles(dir), {
-    code: ["index.html", "public/v.min.js", "src/a.tsx", "src/c.ejs"],
-    unsupported: ["src/d.svelte", "src/e.coffee"],
+    code: ["index.html", "outside/evil.js", "public/v.min.js", "src/a.tsx", "src/c.ejs"],
+    unsupported: ["public/f.wasm", "src/d.svelte", "src/e.coffee"],
     vendored: ["bower_components", "lib/node_modules"],
+    odd: ["src/lib", "src/pipe", "src/x.js"],
   });
 });

@@ -58,8 +58,10 @@ const LICENCES = join(dirname(fileURLToPath(import.meta.url)), "licences");
 // Every file at the top of the repository whose name says it may hold licence terms must be one of
 // them, word for word. A NOTICE file, which Apache-2.0 asks to be kept with the code, may instead
 // hold attribution lines.
-const LICENCE_FILE = /licen|copying|notice|patent|eula|terms/i;
+const LICENCE_FILE = /licen|copying|copyright|legal|notice|patent|eula|terms/i;
 const NOTICE_FILE = /notice/i;
+// A COPYRIGHT file may instead hold copyright notices only.
+const COPYRIGHT_FILE = /copyright/i;
 
 export const BOM = "sbom.spdx.json";
 const LOCKFILE = "package-lock.json";
@@ -81,16 +83,22 @@ class Refusal extends Error {}
 // "END OF TERMS AND CONDITIONS", which some copies of a licence have and others don't, is ignored.
 const CONDITION_WORDS = new Set(["not", "no", "never", "except", "unless", "only", "may", "must", "shall", "provided", "without", "use", "sell", "resale", "commercial", "permission", "permitted", "forbid", "forbids", "prohibit", "prohibits", "prohibited"]);
 // Words that a copyright notice's holder can't contain, on top of CONDITION_WORDS.
-const NOT_A_HOLDER = new Set(["requires", "require", "required", "paid", "payment", "fee", "fees", "agreement", "reserved", "restricted", "restriction", "license", "licensed", "terms"]);
-// A copyright notice and nothing else: "Copyright", "(c)" or "©", years, a holder of at most 12
-// words in one sentence, and an optional "All rights reserved". It must have "(c)", "©" or a year,
-// so a wrapped line of a licence that starts with "copyright notice" isn't taken for one.
+const NOT_A_HOLDER = new Set(["requires", "require", "required", "paid", "payment", "fee", "fees", "agreement", "reserved", "restricted", "restriction", "license", "licensed", "terms",
+  "noncommercial", "exclusively", "solely", "forbidden", "research", "academic", "evaluation", "personal", "internal", "redistribution", "distribution", "deployment", "deploy"]);
+// A copyright notice and nothing else: "Copyright", "(c)" or "©", years, and a holder, then an
+// optional "All rights reserved". It must have "(c)", "©" or a year, so a wrapped line of a
+// licence that starts with "copyright notice" isn't taken for one. The holder is at most 12 name
+// words; then optionally a comma and a company suffix, "and contributors", "and others" or "and
+// affiliates"; then optionally an <email or address>. A comma followed by anything else isn't a
+// plain notice. The templates' own placeholders, such as Apache-2.0's appendix's "[name of
+// copyright owner]", are holders too.
 const YEARS = String.raw`(?:\d{4}(?:\s*[-–]\s*(?:\d{4}|present))?(?:\s*,\s*\d{4}(?:\s*[-–]\s*\d{4})?)*|\[yyyy\]|<year>)`;
 const COPYRIGHT_NOTICE = new RegExp(String.raw`^\s*(?:copyright\s*(?:\(c\)|©)\s*(?:${YEARS},?(?:\s+|$))?|(?:copyright\s+)?(?:\(c\)|©)?\s*${YEARS},?(?:\s+|$)|(?:\(c\)|©)\s*)(.*?)\.?(?:\s+all rights reserved\.?)?\s*$`, "i");
+const HOLDER = /^(?:\[name of copyright owner\]|<(?:copyright holders|name of author|owner)>)$|^(?:[\p{L}\p{N}&'’.-]+(?:\s+[\p{L}\p{N}&'’.-]+)*)?(?:\s*,\s*(?:(?:inc|llc|ltd|corp|gmbh|s\.a)\.?(?:\s+and\s+(?:affiliates|contributors|others))?|and\s+(?:affiliates|contributors|others)))?(?:\s*<[^<>\s]+>)?$/iu;
 const ABBREVIATION = /\b(inc|ltd|co|corp|llc|jr|sr|st|bros|e\.v|b\.v|s\.a)\./gi;
 function isCopyrightNotice(line) {
   const holder = line.match(COPYRIGHT_NOTICE)?.[1];
-  if (holder === undefined || !/^[\p{L}\p{N}\s,&'’@<>()[\]\/:+._-]*$/u.test(holder)) return false;
+  if (holder === undefined || !HOLDER.test(holder)) return false;
   if (/[.;:!?]\s+\S/.test(holder.replace(ABBREVIATION, "$1"))) return false;
   const words = licenceWords(holder);
   return words.length <= 12 && !words.some((w) => CONDITION_WORDS.has(w) || NOT_A_HOLDER.has(w));
@@ -243,10 +251,13 @@ export function checkLicence(dir, kitCommit) {
     const tokens = licenceTokens(text);
     const match = licenceTemplates().find((t) => matchesTemplate(t.nodes, tokens));
     if (match) files[name] = match.id;
-    else if (NOTICE_FILE.test(name)) notices.push({ name, text });
+    else if (COPYRIGHT_FILE.test(name)) {
+      if (text.split("\n").every((l) => !l.trim() || isCopyrightNotice(l))) files[name] = "COPYRIGHT";
+      else problems.push(`${name}: a COPYRIGHT file holds copyright notices only, one to a line.`);
+    } else if (NOTICE_FILE.test(name)) notices.push({ name, text });
     else problems.push(`${name}: not the text of an accepted open-source licence (${OPEN_SOURCE.join(", ")}), word for word, apart from copyright notices.`);
   }
-  const ids = [...new Set(Object.values(files))].sort();
+  const ids = [...new Set(Object.values(files))].filter((id) => id !== "COPYRIGHT").sort();
   for (const { name, text } of notices) {
     if (!ids.includes("Apache-2.0")) problems.push(`${name}: a NOTICE file is kept only with an Apache-2.0 licence; it isn't a licence text either.`);
     else if (licenceWords(text).some((w) => CONDITION_WORDS.has(w) || NOT_A_HOLDER.has(w))) problems.push(`${name}: a NOTICE file holds attribution only, without words such as "not", "only" or "requires".`);
@@ -283,6 +294,9 @@ async function registryManifest(name, version) {
   return response.json();
 }
 
+// A lockfile key npm ci installs from the registry: node_modules/<name>, nested any depth. npm
+// installs a key as a path and follows links in it, so any other key could write elsewhere.
+const LOCKFILE_KEY = /^node_modules\/(@[^/]+\/)?[^/]+(\/node_modules\/(@[^/]+\/)?[^/]+)*$/;
 // The lockfile path of the package an installed package sits inside: "node_modules/a" for
 // "node_modules/a/node_modules/b", and "" (the app itself) for "node_modules/a".
 const parentPath = (path) => path.slice(0, Math.max(0, path.lastIndexOf("/node_modules/")));
@@ -307,6 +321,7 @@ export async function checkLockfile(source, lookup = registryManifest) {
   const bundled = [];
   for (const [path, entry] of Object.entries(lock.packages)) {
     if (path === "") continue;
+    if (!LOCKFILE_KEY.test(path)) { problems.push(`${path}: not a path under node_modules, which is the only place npm ci may install a package from the registry.`); continue; }
     if (entry.link) { problems.push(`${path}: a link to a folder (a workspace or file: dependency), not a package from the registry.`); continue; }
     if (entry.inBundle) {
       if (entry.resolved !== undefined || entry.integrity !== undefined) { problems.push(`${path}: bundled in another package, but has its own resolved or integrity, so npm would download it.`); continue; }
@@ -404,19 +419,24 @@ export function readGitleaks(findings) {
 
 // The files CodeQL's JavaScript extractor reads, by extension, and code it can't read at all.
 // CodeQL also skips node_modules and bower_components folders, so the source may have neither,
-// apart from the top-level node_modules, which npm ci replaces.
+// apart from the top-level node_modules, which npm ci replaces. A WebAssembly binary isn't
+// analysed by any scan, so it counts as code CodeQL can't read; one inside an npm package is
+// installed by npm ci, not committed.
 const CODE_FILE = /\.([cm]?jsx?|es6?|[cm]?ts|tsx|vue|html?|xhtml|ejs|hbs|njk)$/i;
-const UNSUPPORTED_CODE_FILE = /\.(svelte|astro|coffee|litcoffee|handlebars|pug|jade|mdx|marko|erb|liquid|jsm|elm)$/i;
+const UNSUPPORTED_CODE_FILE = /\.(svelte|astro|coffee|litcoffee|handlebars|pug|jade|mdx|marko|erb|liquid|jsm|elm|wasm)$/i;
 
-export function sourceFiles(dir, prefix = "", found = { code: [], unsupported: [], vendored: [] }) {
+export function sourceFiles(dir, prefix = "", found = { code: [], unsupported: [], vendored: [], odd: [] }) {
   for (const entry of readdirSync(join(dir, prefix), { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
     const path = prefix ? `${prefix}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) {
-      if (entry.name === ".git" || path === "node_modules") continue;
+    if (entry.name === ".git") continue;
+    // CodeQL doesn't follow a symbolic link, so a link to code hides it.
+    if (!entry.isDirectory() && !entry.isFile()) found.odd.push(path);
+    else if (entry.isDirectory()) {
+      if (path === "node_modules") continue;
       if (entry.name === "node_modules" || entry.name === "bower_components") found.vendored.push(path);
       else sourceFiles(dir, path, found);
-    } else if (entry.isFile() && CODE_FILE.test(entry.name)) found.code.push(path);
-    else if (entry.isFile() && UNSUPPORTED_CODE_FILE.test(entry.name)) found.unsupported.push(path);
+    } else if (CODE_FILE.test(entry.name)) found.code.push(path);
+    else if (UNSUPPORTED_CODE_FILE.test(entry.name)) found.unsupported.push(path);
   }
   return found;
 }
@@ -428,7 +448,7 @@ export function sourceFiles(dir, prefix = "", found = { code: [], unsupported: [
 // code file wasn't extracted at all (CodeQL skips minified files, for one), or when the source has
 // code CodeQL can't read or a folder of packages it skips, since then no alerts would mean
 // nothing was checked.
-export function readCodeql(sarif, queries, { code: files, unsupported, vendored }) {
+export function readCodeql(sarif, queries, { code: files, unsupported, vendored, odd }) {
   const alerts = { critical: 0, high: 0, lower: 0 };
   let other = 0;
   const problems = [];
@@ -464,6 +484,7 @@ export function readCodeql(sarif, queries, { code: files, unsupported, vendored 
   const skipped = files.filter((f) => !extracted.has(f));
   for (const f of skipped) problems.push(`${f}: CodeQL didn't analyse it.`);
   for (const f of unsupported) problems.push(`${f}: an unsupported code file, which CodeQL can't analyse.`);
+  for (const f of odd) problems.push(`${f}: a symbolic link or special file, which CodeQL doesn't follow.`);
   for (const f of vendored) problems.push(`${f}: a folder of installed packages in the source, which CodeQL skips.`);
   if (files.length === 0) problems.push("The source has no JavaScript or TypeScript for CodeQL to analyse.");
   const { tool, version, bundle, sha256, suite } = TOOLS.codeql;

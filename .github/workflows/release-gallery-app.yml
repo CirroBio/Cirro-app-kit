@@ -94,11 +94,11 @@ jobs:
           path: kit
           persist-credentials: false
 
+      # No npm cache: the repository's Actions cache is written by its own workflows, and restoring
+      # it unpacks files anywhere on the runner.
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: app/package-lock.json
 
       # The build works on a copy of the repository without .git, which no later step reads, and
       # writes only to build-out/. The checkout in app/ is never given to the build, so nothing the
@@ -109,6 +109,14 @@ jobs:
           mkdir build-src build-out
           tar -C app --exclude=./.git -cf - . | tar -C build-src -xf -
           rm -f build-src/.npmrc
+          # npm ci follows links: one could make it write or delete outside build-src. A FIFO or
+          # device file could hang a later step.
+          odd=$(find build-src ! -type f ! -type d)
+          if [[ -n "$odd" ]]; then
+            echo "The repository has symbolic links or special files, which a release can't hold:"
+            echo "$odd"
+            exit 1
+          fi
 
       # Install scripts are off, so installing runs no code from the packages. Every package comes
       # from the address the lockfile gives, which the publish job checks is the registry's, with
@@ -132,12 +140,13 @@ jobs:
             -e BUILD_COMMAND -e BUILD_FOLDER -v "$PWD/build-src:/src:ro" -v "$PWD/build-out:/out" "$BUILD_IMAGE" \
             bash -c 'mkdir /tmp/app && cp -a /src/. /tmp/app/ && cd /tmp/app && bash -c "$BUILD_COMMAND" && cp -a "$BUILD_FOLDER/." /out/'
 
-      # The upload follows symbolic links, so one in the build could upload a file from the runner.
-      - name: Refuse symbolic links in the build
+      # The upload follows symbolic links, so one in the build could upload a file from the runner,
+      # and a FIFO or device file could hang it.
+      - name: Refuse symbolic links and special files in the build
         run: |
-          links=$(find build-out -type l)
-          if [[ -n "$links" ]]; then
-            echo "The build has symbolic links, which a release can't hold."
+          odd=$(find build-out ! -type f ! -type d)
+          if [[ -n "$odd" ]]; then
+            echo "The build has symbolic links or special files, which a release can't hold."
             exit 1
           fi
 
