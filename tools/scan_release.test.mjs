@@ -27,6 +27,13 @@ function repository(files) {
 // A repository with these files, and package.json's "license".
 const licensed = (license, files) => repository({ "package.json": JSON.stringify({ name: "app", license }), ...files });
 
+test("accepts the gallery app template's LICENSE as MIT, placeholders and all", () => {
+  const template = readFileSync(new URL("../templates/gallery-app/repository/LICENSE", import.meta.url), "utf8");
+  const { scan, problems } = checkLicence(licensed("MIT", { LICENSE: template }), "x");
+  assert.deepEqual(problems, []);
+  assert.deepEqual(scan.files, { LICENSE: "MIT" });
+});
+
 test("accepts each open-source licence's text, laid out any way, with its own copyright notices", () => {
   const markdown = `# MIT License\n${mit.replace(/^MIT License\n/, "").replace(/, /g, ",\n  ").replace(/"AS IS"/, "**“AS IS”**")}`;
   const { scan, problems } = checkLicence(licensed("(MIT OR Apache-2.0)", { "LICENSE.md": markdown, "LICENSE-APACHE": licenceText("Apache-2.0") }), "abc123");
