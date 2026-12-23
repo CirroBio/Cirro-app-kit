@@ -137,14 +137,20 @@ test("refuses links outside the repository, folders nothing links to or that are
 test("refuses a package with its own shrinkwrap", async () => {
   const dir = repository({ "package-lock.json": lockfile({ "node_modules/p": { ...fromRegistry("p", "1.0.0"), hasShrinkwrap: true } }) });
   assert.match((await checkLockfile(dir, registry)).problems[0], /its own npm-shrinkwrap\.json/);
+  // npm reads these too, from any entry, though it never writes them.
+  const entries = { "node_modules/p": { ...fromRegistry("p", "1.0.0"), _hasShrinkwrap: true }, "node_modules/q": { version: "1.0.0", inBundle: true, _resolved: "http://127.0.0.1/q.tgz" }, "node_modules/x": { resolved: "vendor/x", link: true }, "vendor/x": { version: "1.0.0", _hasShrinkwrap: true }, "": { name: "app", _integrity: "sha512-x" } };
+  const { problems } = await checkLockfile(repository({ "vendor/x/package.json": "{}", "package-lock.json": lockfile(entries) }), registry);
+  assert.deepEqual(problems.map((p) => p.split(", which")[0]), ["node_modules/p: has _hasShrinkwrap", "node_modules/q: has _resolved", "the app itself: has _integrity", "vendor/x: has _hasShrinkwrap"]);
 });
 
 // OSV-Scanner and Syft match JSON keys whatever their case, and the later one wins; npm doesn't.
 test("gives the scanners only the fields npm reads", async () => {
   const dir = repository({ "package-lock.json": lockfile({ "node_modules/lodash": { ...fromRegistry("lodash", "4.17.15"), dev: true, Name: "is-number", Version: "7.0.0" } }) });
   const { problems, lock } = await checkLockfile(dir, registry);
-  assert.deepEqual(problems, []);
-  assert.deepEqual(lock.packages["node_modules/lodash"], { ...fromRegistry("lodash", "4.17.15"), dev: true });
+  assert.match(problems[0], /has Name, Version, which npm doesn't write/);
+  assert.equal(lock.packages["node_modules/lodash"], undefined);
+  const annotated = repository({ "package-lock.json": lockfile({ "node_modules/lodash": { ...fromRegistry("lodash", "4.17.15"), dev: true, license: "MIT", engines: { node: ">=4" } } }) });
+  assert.deepEqual((await checkLockfile(annotated, registry)).lock.packages["node_modules/lodash"], { ...fromRegistry("lodash", "4.17.15"), dev: true });
 });
 
 test("finds packages installed that the lockfile doesn't list, or lists with another version", () => {
@@ -166,6 +172,8 @@ test("finds packages installed that the lockfile doesn't list, or lists with ano
     "node_modules/parent/node_modules/hidden: hidden@1.0.0 is installed, and the lockfile lists nothing there.",
     "node_modules/parent/node_modules/lodash: lodash@4.17.15 is installed, and the lockfile lists lodash@4.99.0.",
   ]);
+  mkdirSync(join(dir, "vendor/gallery-client/node_modules"));
+  assert.match(checkInstalled(dir).at(-1), /vendor\/gallery-client\/node_modules: packages were installed/);
 });
 
 // npm ci installs a lockfile key as a path, following any symbolic link in it, so a key outside
@@ -194,9 +202,9 @@ test("refuses a name that isn't npm's, a name other than its path's, and an odd 
   assert.deepEqual((await checkLockfile(dir, registry)).problems, [
     "node_modules/.: not a node_modules/<package name> path, with a name by npm's rules, which is the only kind npm ci installs from the registry.",
     "node_modules/a/node_modules/..: not a node_modules/<package name> path, with a name by npm's rules, which is the only kind npm ci installs from the registry.",
-    "node_modules/alias: named real, not alias as its path says; aliases aren't accepted. \"npm ls alias\" shows which package brings it in; upgrade or replace that one.",
+    "node_modules/alias: named real, not alias as its path says; aliases aren't accepted. \"npm ls alias --package-lock-only\" shows which package brings it in; upgrade or replace that one.",
     "node_modules/lod%61sh: not a node_modules/<package name> path, with a name by npm's rules, which is the only kind npm ci installs from the registry.",
-    "node_modules/lodash: named lod%61sh, not lodash as its path says; aliases aren't accepted. \"npm ls lodash\" shows which package brings it in; upgrade or replace that one.",
+    "node_modules/lodash: named lod%61sh, not lodash as its path says; aliases aren't accepted. \"npm ls lodash --package-lock-only\" shows which package brings it in; upgrade or replace that one.",
     "node_modules/v: its version isn't a plain semantic version.",
   ]);
 });
@@ -329,6 +337,13 @@ test("fails on a high or critical CodeQL security alert, suppressed or not", () 
   const critical = readCodeql(sarif([at("js/code-injection", { suppressions: [{ kind: "inSource" }] })]), [QUERY], sourceOf(["src/run.ts"]));
   assert.equal(critical.scan.passed, false);
   assert.deepEqual(critical.problems, ["src/run.ts:2: js/code-injection (critical, 9.3)."]);
+});
+
+test("records an alert about a server kept busy without failing", () => {
+  const report = sarif([{ ruleId: "js/resource-exhaustion", locations: [{ physicalLocation: { artifactLocation: { uri: "serve.mjs" } } }] }]);
+  report.runs[0].tool = { driver: { rules: [{ id: "js/resource-exhaustion", properties: { "security-severity": "7.5" } }] } };
+  const { scan } = readCodeql(report, [QUERY], sourceOf(["src/run.ts"]));
+  assert.deepEqual([scan.passed, scan.allowed, scan.alerts.high], [true, 1, 0]);
 });
 
 const sourceOf = (code, unsupported = [], vendored = [], odd = []) => ({ code, unsupported, vendored, odd });

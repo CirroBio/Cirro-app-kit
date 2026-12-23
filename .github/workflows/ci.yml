@@ -60,6 +60,32 @@ jobs:
             if (scans.malware.files !== 2 || scans.dependencies.packages.production !== 1) throw new Error(JSON.stringify(scans));
           ' "$RUNNER_TEMP/scans"
 
+  # Weekly, an app made from the gallery's published starter as docs/publishing-gallery-apps.md
+  # says: it must build and pass the same scans.
+  starter-scans:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build and scan the starter
+        run: |
+          mkdir work && cd work
+          curl -sfL https://gallery.apps.cirro.bio/docs/starter/starter.tar.gz | tar xz
+          cd cirro-gallery-app
+          mkdir -p vendor/gallery-client
+          tar -xzf vendor/cirrobio-gallery-client-*.tgz -C vendor/gallery-client --strip-components=1
+          rm vendor/cirrobio-gallery-client-*.tgz
+          npm install --ignore-scripts --no-audit --no-fund ./vendor/gallery-client
+          npm run build
+          node ../../tools/scan_release.mjs installed --source .
+          mv dist ../build
+          rm -rf node_modules
+          node ../../tools/scan_release.mjs --source . --build ../build --out ../scans \
+            --name CirroBio/starter --version v1.0.0 --license ../../tools/fixtures/gallery-app/license.json
+
   docs:
     runs-on: ubuntu-latest
     steps:

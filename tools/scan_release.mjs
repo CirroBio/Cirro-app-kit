@@ -52,6 +52,9 @@ export const TOOLS = {
     suite: "codeql/javascript-queries:codeql-suites/javascript-code-scanning.qls",
   },
 };
+// Rules whose alerts are recorded but don't stop a release: they are about a server being kept
+// busy, and what an app's repository serves is its own local development server.
+const CODEQL_SERVER_RULES = new Set(["js/resource-exhaustion"]);
 const CODEQL_QUERIES = "/codeql/qlpacks/codeql/javascript-queries/";
 
 export const BOM = "sbom.spdx.json";
@@ -135,6 +138,12 @@ const parentPath = (path) => path.slice(0, Math.max(0, path.length - `/node_modu
 const FOLDER_PART = String.raw`(?!node_modules(?:/|$))[a-zA-Z0-9@_-][a-zA-Z0-9@._-]*`;
 const FOLDER = new RegExp(`^${FOLDER_PART}(/${FOLDER_PART})*$`);
 
+// The fields npm writes in a lockfile entry. Any other is refused: npm also reads some it never
+// writes, such as "_resolved" and "_hasShrinkwrap", which install packages from other addresses.
+const ENTRY_FIELDS = new Set(["name", "version", "resolved", "integrity", "link", "dev", "optional", "devOptional", "peer", "inBundle",
+  "dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "peerDependenciesMeta", "bundleDependencies", "acceptDependencies",
+  "bin", "engines", "os", "cpu", "libc", "license", "funding", "deprecated", "hasInstallScript", "workspaces"]);
+
 // Ties every package the build installs to the package OSV-Scanner checks under its name and
 // version. Each comes from the public npm registry at the address for that name and version, with
 // exactly the integrity the registry gives it: npm accepts a tarball matching any one of several
@@ -173,6 +182,10 @@ export async function checkLockfile(source, lookup = registryManifest) {
   const bundled = [];
   const linked = new Set(Object.values(lock.packages).filter((e) => e.link === true).map((e) => e.resolved));
   for (const [path, entry] of Object.entries(lock.packages)) {
+    if (entry.hasShrinkwrap === undefined) {
+      const unknown = Object.keys(entry).filter((field) => !ENTRY_FIELDS.has(field));
+      if (unknown.length) { problems.push(`${path || "the app itself"}: has ${unknown.join(", ")}, which npm doesn't write in a lockfile. Delete ${LOCKFILE} and run npm install.`); continue; }
+    }
     if (path === "") continue;
     // npm installs what a package's own npm-shrinkwrap.json names, from any address, when its
     // entry has this.
@@ -202,7 +215,7 @@ export async function checkLockfile(source, lookup = registryManifest) {
     // The name OSV-Scanner and the bill of materials record must be the one npm installs, so an
     // alias (a "name" other than the key's) isn't accepted.
     const name = installedName(path);
-    if (entry.name !== undefined && entry.name !== name) { problems.push(`${path}: named ${entry.name}, not ${name} as its path says; aliases aren't accepted. "npm ls ${name}" shows which package brings it in; upgrade or replace that one.`); continue; }
+    if (entry.name !== undefined && entry.name !== name) { problems.push(`${path}: named ${entry.name}, not ${name} as its path says; aliases aren't accepted. "npm ls ${name} --package-lock-only" shows which package brings it in; upgrade or replace that one.`); continue; }
     const expected = `${REGISTRY}${name}/-/${name.split("/").pop()}-${entry.version}.tgz`;
     if (entry.resolved !== expected) {
       const tarball = /^(file:|https:\/\/gallery\.apps\.cirro\.bio\/).*\.tgz$/.test(entry.resolved) ? " Unpack the tarball into a folder of the repository and depend on the folder: see \"The gallery client\" in docs/publishing-gallery-apps.md." : "";
@@ -249,7 +262,7 @@ export async function checkLockfile(source, lookup = registryManifest) {
 
 // Compares what npm ci put in node_modules with the lockfile: every package installed must be one
 // the lockfile lists at that path, with that version. A package's tarball can bundle others, whose
-// versions only its files show. Packages listed but not installed are other platforms' or optional.
+// versions only its files show. A folder of the repository gets no packages of its own. Packages listed but not installed are other platforms' or optional.
 export function checkInstalled(source) {
   const { packages } = JSON.parse(readFileSync(join(source, LOCKFILE), "utf8"));
   const problems = [];
@@ -274,6 +287,9 @@ export function checkInstalled(source) {
     }
   };
   visit("node_modules");
+  for (const { link, resolved } of Object.values(packages)) {
+    if (link && existsSync(join(source, resolved, "node_modules"))) problems.push(`${resolved}/node_modules: packages were installed in a folder of the repository, which the lockfile doesn't list.`);
+  }
   return problems.sort();
 }
 
@@ -366,6 +382,7 @@ export function sourceFiles(dir, prefix = "", found = { code: [], unsupported: [
 export function readCodeql(sarif, queries, { code: files, unsupported, vendored, odd }) {
   const alerts = { critical: 0, high: 0, lower: 0 };
   let other = 0;
+  let allowed = 0;
   const problems = [];
   const outside = queries.filter((q) => !q.startsWith(CODEQL_QUERIES));
   if (outside.length || queries.length === 0) problems.push(`The suite resolved to ${queries.length} queries, ${outside.length} of them outside the CodeQL bundle: ${outside.slice(0, 3).join(", ")}.`);
@@ -388,6 +405,7 @@ export function readCodeql(sarif, queries, { code: files, unsupported, vendored,
       const id = result.ruleId ?? result.rule?.id;
       const s = severity.get(id);
       if (s === undefined) { other += 1; continue; }
+      if (CODEQL_SERVER_RULES.has(id)) { allowed += 1; continue; }
       const level = s >= CRITICAL ? "critical" : s >= HIGH ? "high" : "lower";
       alerts[level] += 1;
       if (level !== "lower") {
@@ -404,7 +422,7 @@ export function readCodeql(sarif, queries, { code: files, unsupported, vendored,
   if (files.length === 0) problems.push("The source has no JavaScript or TypeScript for CodeQL to analyse.");
   const { tool, version, bundle, sha256, suite } = TOOLS.codeql;
   return {
-    scan: { tool, version, bundle, sha256, suite: basename(suite, ".qls"), on: ["source"], passed: problems.length === 0, files: { code: files.length, extracted: files.length - skipped.length }, alerts, other },
+    scan: { tool, version, bundle, sha256, suite: basename(suite, ".qls"), on: ["source"], passed: problems.length === 0, files: { code: files.length, extracted: files.length - skipped.length }, alerts, allowed, other },
     problems,
   };
 }
