@@ -1,0 +1,30 @@
+name: release
+
+# Releases the app when a tag v<major>.<minor>.<patch> is pushed, such as v1.2.0: the App Kit's release workflow
+# builds it, checks and scans it, publishes it to this repository's GitHub Pages site as
+# releases/<tag>/, and signs it. A failed scan stops the release. A published release is never
+# changed; to change one, push a new tag.
+#
+# The App Kit is pinned to a commit on its main branch: releases signed at any other commit are
+# refused. Move the pin only to a commit on main that you have reviewed, in Dependabot's pull
+# requests too.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # keep published releases on the gh-pages branch
+  id-token: write # sign the release
+  attestations: write # store the signature, and read it back before deploying
+  actions: read # check that the build ran on GitHub's own runners
+  pages: write # deploy to GitHub Pages
+
+jobs:
+  release:
+    uses: CirroBio/Cirro-app-kit/.github/workflows/release-gallery-app.yml@APP_KIT_COMMIT # replace with the full SHA of a commit on the App Kit's main
+    # The defaults are shown. build-command must be "npm run <script>". An app whose own site is served from the same Pages sets
+    # site-folder: gallery, the only other value it takes.
+    with:
+      build-command: npm run build
+      build-folder: dist
+      site-folder: ""

@@ -1,0 +1,1 @@
+{ "name": "fixture", "version": "1.0.0", "private": true, "type": "module", "dependencies": { "greeting": "file:vendor/greeting", "is-number": "7.0.0" } }

@@ -1,0 +1,15 @@
+# Dependabot version updates: a weekly pull request for outdated npm packages and GitHub Actions.
+# Security updates and alerts are turned on in the repository's settings, not here.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      npm:
+        patterns: ["*"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
