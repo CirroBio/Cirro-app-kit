@@ -147,7 +147,7 @@ test("refuses a package with its own shrinkwrap", async () => {
 test("gives the scanners only the fields npm reads", async () => {
   const dir = repository({ "package-lock.json": lockfile({ "node_modules/lodash": { ...fromRegistry("lodash", "4.17.15"), dev: true, Name: "is-number", Version: "7.0.0" } }) });
   const { problems, lock } = await checkLockfile(dir, registry);
-  assert.match(problems[0], /has Name, Version, which npm doesn't write/);
+  assert.match(problems[0], /has Name, Version, which a release doesn't accept/);
   assert.equal(lock.packages["node_modules/lodash"], undefined);
   const annotated = repository({ "package-lock.json": lockfile({ "node_modules/lodash": { ...fromRegistry("lodash", "4.17.15"), dev: true, license: "MIT", engines: { node: ">=4" } } }) });
   assert.deepEqual((await checkLockfile(annotated, registry)).lock.packages["node_modules/lodash"], { ...fromRegistry("lodash", "4.17.15"), dev: true });

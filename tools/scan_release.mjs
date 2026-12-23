@@ -138,8 +138,8 @@ const parentPath = (path) => path.slice(0, Math.max(0, path.length - `/node_modu
 const FOLDER_PART = String.raw`(?!node_modules(?:/|$))[a-zA-Z0-9@_-][a-zA-Z0-9@._-]*`;
 const FOLDER = new RegExp(`^${FOLDER_PART}(/${FOLDER_PART})*$`);
 
-// The fields npm writes in a lockfile entry. Any other is refused: npm also reads some it never
-// writes, such as "_resolved" and "_hasShrinkwrap", which install packages from other addresses.
+// The fields npm writes in the entry of an unchanged package. Any other is refused: npm also reads
+// some it never writes, such as "_resolved" and "_hasShrinkwrap", which install packages from other addresses.
 const ENTRY_FIELDS = new Set(["name", "version", "resolved", "integrity", "link", "dev", "optional", "devOptional", "peer", "inBundle",
   "dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "peerDependenciesMeta", "bundleDependencies", "acceptDependencies",
   "bin", "engines", "os", "cpu", "libc", "license", "funding", "deprecated", "hasInstallScript", "workspaces"]);
@@ -186,7 +186,7 @@ export async function checkLockfile(source, lookup = registryManifest) {
     // entry has this.
     if (entry.hasShrinkwrap !== undefined) { problems.push(`${path}: carries its own npm-shrinkwrap.json, whose packages this lockfile doesn't list. Use a version of the package without one.`); continue; }
     const unknown = Object.keys(entry).filter((field) => !ENTRY_FIELDS.has(field));
-    if (unknown.length) { problems.push(`${path || "the app itself"}: has ${unknown.join(", ")}, which npm doesn't write in a lockfile. Delete ${LOCKFILE} and run npm install.`); continue; }
+    if (unknown.length) { problems.push(`${path || "the app itself"}: has ${unknown.join(", ")}, which a release doesn't accept: such fields can change which package npm installs.`); continue; }
     if (path === "") continue;
     if (FOLDER.test(path)) {
       const folder = join(source, path);
