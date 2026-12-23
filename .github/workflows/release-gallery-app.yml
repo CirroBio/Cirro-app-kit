@@ -251,7 +251,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ran='.jobs[] | select(.runner_group_id != null) | select(.conclusion == "success" or .status == "in_progress")'
+          ran='.jobs[] | select(.runner_group_id != null or .runner_group_name != "GitHub Actions") | select(.conclusion == "success" or .status == "in_progress")'
           jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" \
             --jq "$ran | if .runner_group_id == 0 and .runner_group_name == \"GitHub Actions\" then \"hosted\" else \"other\" end")
           if [[ $(grep -c '^hosted$' <<< "$jobs") -lt 2 ]] || grep -q '^other$' <<< "$jobs"; then

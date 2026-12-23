@@ -164,6 +164,7 @@ test("publish refuses a run with a job on another runner, and accepts a re-run o
   assert.deepEqual(kinds(hosted, publishing, waiting), ["hosted", "hosted"]);
   assert.deepEqual(kinds(hosted, { ...hosted, conclusion: "failure" }, carriedOver, publishing), ["hosted", "hosted"]);
   assert.deepEqual(kinds(own, carriedOver, publishing), ["other", "hosted"]);
+  assert.deepEqual(kinds(hosted, { ...own, runner_group_id: null }, publishing), ["hosted", "other", "hosted"]);
   assert.deepEqual(kinds({ ...own, runner_group_name: "GitHub Actions" }, publishing), ["other", "hosted"]);
 });
 
