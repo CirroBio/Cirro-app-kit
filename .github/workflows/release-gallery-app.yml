@@ -245,12 +245,13 @@ jobs:
 
       # A repository can register a runner of its own under the label ubuntu-latest, and a build
       # made there could be anything. The signature says where this job ran, not the build job, so
-      # every job of the run, in every attempt, must have used a runner of GitHub's.
+      # every job of the run, in every attempt, must have used a runner of GitHub's. Re-running
+      # failed jobs lists the others again with no runner group; their first entry still has it.
       - name: Check every job ran on GitHub's runners
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ran='.jobs[] | select(.conclusion == "success" or .status == "in_progress")'
+          ran='.jobs[] | select(.runner_group_id != null) | select(.conclusion == "success" or .status == "in_progress")'
           jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" \
             --jq "$ran | if .runner_group_id == 0 and .runner_group_name == \"GitHub Actions\" then \"hosted\" else \"other\" end")
           if [[ $(grep -c '^hosted$' <<< "$jobs") -lt 2 ]] || grep -q '^other$' <<< "$jobs"; then
@@ -390,7 +391,7 @@ jobs:
   deploy:
     needs: publish
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
       contents: read
       attestations: read # verify the releases' signatures

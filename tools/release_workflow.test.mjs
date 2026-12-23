@@ -1,6 +1,7 @@
 // Checks on .github/workflows/release-gallery-app.yml. Run: node --test tools/
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { TOOLS } from "./scan_release.mjs";
 
@@ -149,6 +150,23 @@ test("publish checks its runners, commit and scans, then signs the release's cir
   assert.equal(permissions("publish").actions, "read");
 });
 
+// Runs the step's own filter on answers shaped as GitHub's.
+test("publish refuses a run with a job on another runner, and accepts a re-run of failed jobs", () => {
+  const lines = jobLines("publish").join("\n");
+  const ran = lines.match(/ran='(.*)'\n/)[1];
+  const filter = lines.match(/--jq "(\$ran .*)"\)\n/)[1].replace("$ran", () => ran).replaceAll('\\"', '"');
+  const kinds = (...jobs) => execFileSync("jq", ["-r", filter], { input: JSON.stringify({ jobs }), encoding: "utf8" }).trim().split("\n");
+  const hosted = { status: "completed", conclusion: "success", runner_group_id: 0, runner_group_name: "GitHub Actions" };
+  const publishing = { ...hosted, status: "in_progress", conclusion: null };
+  const waiting = { status: "queued", conclusion: null, runner_group_id: null, runner_group_name: null };
+  const own = { ...hosted, runner_group_id: 1, runner_group_name: "Default" };
+  const carriedOver = { ...hosted, runner_group_id: null };
+  assert.deepEqual(kinds(hosted, publishing, waiting), ["hosted", "hosted"]);
+  assert.deepEqual(kinds(hosted, { ...hosted, conclusion: "failure" }, carriedOver, publishing), ["hosted", "hosted"]);
+  assert.deepEqual(kinds(own, carriedOver, publishing), ["other", "hosted"]);
+  assert.deepEqual(kinds({ ...own, runner_group_name: "GitHub Actions" }, publishing), ["other", "hosted"]);
+});
+
 test("deploy checks every release against the live site and its signature before uploading", () => {
   const lines = jobLines("deploy").filter((line) => !/^\s*#/.test(line)).join("\n").replace(/\\\n\s*/g, "");
   assert.match(lines, /^ {4}needs: publish$/m);
@@ -161,5 +179,6 @@ test("deploy checks every release against the live site and its signature before
     "links=$(find site -path site/.git -prune -o -type l -print)",
   ]) assert.ok(lines.indexOf(step) !== -1 && lines.indexOf(step) < upload, step);
   // A re-run of the job in the same run needs an artifact name of its own.
+  assert.equal(lines.match(/continue-on-error/g).length, 1, "a failed second try fails the job");
   assert.equal(lines.match(/name: github-pages-\$\{\{ github\.run_attempt \}\}/g).length, 3);
 });
