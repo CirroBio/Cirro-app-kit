@@ -182,14 +182,12 @@ export async function checkLockfile(source, lookup = registryManifest) {
   const bundled = [];
   const linked = new Set(Object.values(lock.packages).filter((e) => e.link === true).map((e) => e.resolved));
   for (const [path, entry] of Object.entries(lock.packages)) {
-    if (entry.hasShrinkwrap === undefined) {
-      const unknown = Object.keys(entry).filter((field) => !ENTRY_FIELDS.has(field));
-      if (unknown.length) { problems.push(`${path || "the app itself"}: has ${unknown.join(", ")}, which npm doesn't write in a lockfile. Delete ${LOCKFILE} and run npm install.`); continue; }
-    }
-    if (path === "") continue;
     // npm installs what a package's own npm-shrinkwrap.json names, from any address, when its
     // entry has this.
     if (entry.hasShrinkwrap !== undefined) { problems.push(`${path}: carries its own npm-shrinkwrap.json, whose packages this lockfile doesn't list. Use a version of the package without one.`); continue; }
+    const unknown = Object.keys(entry).filter((field) => !ENTRY_FIELDS.has(field));
+    if (unknown.length) { problems.push(`${path || "the app itself"}: has ${unknown.join(", ")}, which npm doesn't write in a lockfile. Delete ${LOCKFILE} and run npm install.`); continue; }
+    if (path === "") continue;
     if (FOLDER.test(path)) {
       const folder = join(source, path);
       if (!linked.has(path)) problems.push(`${path}: a folder no dependency links to; remove it from ${LOCKFILE} by running npm install.`);
@@ -204,6 +202,10 @@ export async function checkLockfile(source, lookup = registryManifest) {
       continue;
     }
     if (typeof entry.version !== "string" || !VERSION.test(entry.version)) { problems.push(`${path}: its version isn't a plain semantic version.`); continue; }
+    // The name OSV-Scanner and the bill of materials record must be the one npm installs, so an
+    // alias (a "name" other than the key's) isn't accepted.
+    const name = installedName(path);
+    if (entry.name !== undefined && entry.name !== name) { problems.push(`${path}: named ${entry.name}, not ${name} as its path says; aliases aren't accepted. "npm ls ${name} --package-lock-only" shows which package brings it in; upgrade or replace that one.`); continue; }
     if (entry.inBundle) {
       if (entry.resolved !== undefined || entry.integrity !== undefined) { problems.push(`${path}: bundled in another package, but has its own resolved or integrity, so npm would download it.`); continue; }
       let top = path;
@@ -212,10 +214,6 @@ export async function checkLockfile(source, lookup = registryManifest) {
       accepted.set(path, { version: entry.version, inBundle: true, ...(entry.dev === true && { dev: true }) });
       continue;
     }
-    // The name OSV-Scanner and the bill of materials record must be the one npm installs, so an
-    // alias (a "name" other than the key's) isn't accepted.
-    const name = installedName(path);
-    if (entry.name !== undefined && entry.name !== name) { problems.push(`${path}: named ${entry.name}, not ${name} as its path says; aliases aren't accepted. "npm ls ${name} --package-lock-only" shows which package brings it in; upgrade or replace that one.`); continue; }
     const expected = `${REGISTRY}${name}/-/${name.split("/").pop()}-${entry.version}.tgz`;
     if (entry.resolved !== expected) {
       const tarball = /^(file:|https:\/\/gallery\.apps\.cirro\.bio\/).*\.tgz$/.test(entry.resolved) ? " Unpack the tarball into a folder of the repository and depend on the folder: see \"The gallery client\" in docs/publishing-gallery-apps.md." : "";
@@ -254,6 +252,9 @@ export async function checkLockfile(source, lookup = registryManifest) {
     const manifest = bundler && manifests.get(`${bundler.name}@${bundler.version}`);
     const list = manifest && (manifest.bundleDependencies ?? manifest.bundledDependencies);
     const names = list === true ? Object.keys(manifest.dependencies ?? {}) : Array.isArray(list) ? list : [];
+    // Without this on the parent's own entry, npm fetches the package from the registry instead.
+    const listed = b.bundler && lock.packages[b.bundler].bundleDependencies;
+    if (names.includes(b.name) && !(Array.isArray(listed) && listed.includes(b.name))) problems.push(`${b.path}: marked as bundled, but ${LOCKFILE} doesn't list ${b.name} in ${b.bundler}'s bundleDependencies. Delete ${LOCKFILE} and run npm install.`);
     if (!names.includes(b.name)) problems.push(`${b.path}: marked as bundled, but ${b.bundler ? `${b.bundler} doesn't bundle ${b.name} in the registry's manifest` : "the app itself bundles nothing"}.`);
   }
   if (mirrored) problems.push(`If these addresses are a mirror's, delete ${LOCKFILE} and node_modules and run npm install --registry=${REGISTRY}`);

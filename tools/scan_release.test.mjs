@@ -217,7 +217,7 @@ test("refuses node_modules as a scope or a name, and reads a scoped name whole",
     "node_modules/@node_modules/lodash": lodash,
     "node_modules/a/node_modules/@node_modules/lodash": lodash,
     "node_modules/node_modules": fromRegistry("node_modules", "1.0.0"),
-    "node_modules/@s/b": fromRegistry("@s/b", "1.0.0"),
+    "node_modules/@s/b": { ...fromRegistry("@s/b", "1.0.0"), bundleDependencies: ["@u/kid"] },
     "node_modules/@s/b/node_modules/@t/c": fromRegistry("@t/c", "1.0.0"),
     "node_modules/@s/b/node_modules/@u/kid": { version: "1.0.0", inBundle: true },
     "": { name: "app", version: "1.0.0", inBundle: true },
@@ -245,7 +245,7 @@ test("refuses an integrity with a second hash, which npm would accept a tarball 
 test("accepts a bundled package only inside a registry package whose manifest bundles it", async () => {
   const bundler = async (name) => ({ ...(await registry(name)), bundleDependencies: name === "parent" ? ["kid"] : undefined });
   const ok = repository({ "package-lock.json": lockfile({
-    "node_modules/parent": fromRegistry("parent", "1.0.0"),
+    "node_modules/parent": { ...fromRegistry("parent", "1.0.0"), bundleDependencies: ["kid"] },
     "node_modules/parent/node_modules/kid": { version: "1.0.0", inBundle: true },
     "node_modules/parent/node_modules/kid/node_modules/grandkid": { version: "1.0.0", inBundle: true },
   }) });
@@ -263,6 +263,10 @@ test("accepts a bundled package only inside a registry package whose manifest bu
   assert.deepEqual(problems.map((p) => p.split(":")[0]), ["node_modules/is-number/node_modules/sneaky", "node_modules/is-number/node_modules/unlisted", "node_modules/parent/node_modules/other", "node_modules/sneaky2", "node_modules/sneaky3"]);
   assert.match(problems[0], /own resolved or integrity/);
   assert.match(problems[4], /the app itself bundles nothing/);
+  // npm installs another package for either of these, from the registry.
+  const swapped = async (parent, kid) => (await checkLockfile(repository({ "package-lock.json": lockfile({ "node_modules/parent": { ...fromRegistry("parent", "1.0.0"), ...parent }, "node_modules/parent/node_modules/kid": { version: "1.0.0", inBundle: true, ...kid } }) }), bundler)).problems.join();
+  assert.match(await swapped({ bundleDependencies: ["kid"] }, { name: "other-pkg" }), /named other-pkg, not kid/);
+  assert.match(await swapped({}, {}), /doesn't list kid in node_modules\/parent's bundleDependencies/);
 });
 
 const osvPackage = (name, dev, groups = [], vulnerabilities = []) => ({
