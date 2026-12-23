@@ -41,6 +41,7 @@ test("adds the scan results to release, and the bill of materials as a listed fi
   const manifest = JSON.parse(readFileSync(join(site, "releases/v1/cirro-app.json"), "utf8"));
   assert.deepEqual(manifest.release.scans, { secrets: { tool: "Gitleaks", passed: true } });
   assert.equal(manifest.release.sbom, "sbom.spdx.json");
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(site, "versions.json"), "utf8")).releases[0]), ["tag", "path", "published"]);
   assert.equal(manifest.files["sbom.spdx.json"], sha256('{"spdxVersion":"SPDX-2.3"}'));
   assert.deepEqual(verify({ site }), []);
   assert.throws(() => publish({ build: build({ "index.html": "a", "sbom.spdx.json": "{}" }), site, tag: "v2", sbom: join(results, "sbom.spdx.json") }), /bill of materials/);
@@ -51,6 +52,15 @@ test("never changes a published release", () => {
   publish({ build: build({ "index.html": "a" }), site, tag: "v1" });
   assert.throws(() => publish({ build: build({ "index.html": "b" }), site, tag: "v1" }), /already published/);
   assert.equal(readFileSync(join(site, "releases/v1/index.html"), "utf8"), "a");
+});
+
+// The gallery opens the first release listed as "latest".
+test("refuses a version below the newest one published", () => {
+  const site = mkdtempSync(join(tmpdir(), "site-"));
+  for (const tag of ["v1.9.0", "v1.10.0"]) publish({ build: build({ "index.html": tag }), site, tag });
+  for (const tag of ["v1.9.1", "v0.99.0"]) assert.throws(() => publish({ build: build({ "index.html": "a" }), site, tag }), /older than v1\.10\.0/);
+  publish({ build: build({ "index.html": "a" }), site, tag: "v2.0.0" });
+  assert.deepEqual(verify({ site }), []);
 });
 
 test("refuses what the gallery would refuse", () => {

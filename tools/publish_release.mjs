@@ -37,6 +37,20 @@ const VERSIONS = "versions.json";
 const BOM = "sbom.spdx.json";
 const MAX_FILES = 5000;
 
+// A release version the release workflow accepts. The gallery opens the newest entry of
+// versions.json as "latest", so a version is only ever added above the ones before it.
+const VERSION_TAG = /^v(\d+)\.(\d+)\.(\d+)$/;
+
+function newestVersion(releases) {
+  const versions = releases.map((r) => VERSION_TAG.exec(r.tag)).filter(Boolean);
+  return versions.reduce((a, b) => (a && !isNewer(b, a) ? a : b), null);
+}
+
+function isNewer(a, b) {
+  const i = [1, 2, 3].find((n) => Number(a[n]) !== Number(b[n]));
+  return i !== undefined && Number(a[i]) > Number(b[i]);
+}
+
 export const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 class Refusal extends Error {}
@@ -83,6 +97,11 @@ export function publish({ build, site, tag, commit, repository, scans, sbom, pub
   if (existsSync(target) || versions.releases.some((r) => r.tag === tag)) {
     throw new Refusal(`Release ${tag} is already published. A published release is never changed; publish a new tag.`);
   }
+  const version = VERSION_TAG.exec(tag);
+  const newest = newestVersion(versions.releases);
+  if (version && newest && !isNewer(version, newest)) {
+    throw new Refusal(`${tag} is older than ${newest[0]}, which is already published. The gallery opens the last release published as the latest, so tag a version above ${newest[0]}.`);
+  }
 
   const files = filesUnder(build);
   if (files.length > MAX_FILES) throw new Refusal(`The build has ${files.length} files; the gallery opens at most ${MAX_FILES}.`);
@@ -117,7 +136,7 @@ export function publish({ build, site, tag, commit, repository, scans, sbom, pub
   const manifest = Buffer.from(`${JSON.stringify({ ...own, files: listed, release }, null, 2)}\n`);
   writeFileSync(join(target, MANIFEST), manifest);
 
-  versions.releases = [{ tag, path: `releases/${tag}/`, ...release }, ...versions.releases];
+  versions.releases = [{ tag, path: `releases/${tag}/`, published, commit: release.commit, repository: release.repository }, ...versions.releases];
   writeFileSync(join(site, VERSIONS), `${JSON.stringify(versions, null, 2)}\n`);
   writeFileSync(join(site, ".nojekyll"), "");
   return { tag, fingerprint: sha256(manifest), files: Object.keys(listed).length };

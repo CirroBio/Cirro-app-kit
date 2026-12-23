@@ -4,21 +4,22 @@
 // job of .github/workflows/release-gallery-app.yml; see docs/publishing-gallery-apps.md.
 //
 //   node scan_release.mjs --source <the repository at the tag> --build <build folder> \
-//        --out <folder> --name <owner/repo> --version <tag> --kit-commit <App Kit sha>
+//        --out <folder> --name <owner/repo> --version <tag> --license <GitHub's answer, as JSON>
 //   node scan_release.mjs lockfile --source <repository>    (the lockfile check alone)
+//   node scan_release.mjs installed --source <repository>   (node_modules against the lockfile)
 //
 // Writes <out>/scans.json and <out>/sbom.spdx.json, prints a summary, and exits 1 if any scan fails.
 //
 //   malware        ClamAV on the build, with a database updated just before
-//   dependencies   package-lock.json: every package must come from the public npm registry with
-//                  exactly the registry's integrity, and OSV-Scanner fails on a high or critical advisory,
-//                  or a malicious-package report, for any package in it, dev dependencies too
+//   dependencies   package-lock.json: every package must be a folder of the repository, or come from
+//                  the public npm registry with exactly the registry's integrity, and OSV-Scanner
+//                  fails on a high or critical advisory, or a malicious-package report, for any
+//                  package in it, dev dependencies too
 //   secrets        Gitleaks on the source and on the build
 //   code           CodeQL on the source (javascript-typescript, no build): fails on a high or
 //                  critical security alert, and when a code file wasn't analysed or can't be
-//   license        every file at the top of the source whose name says it may hold licence terms
-//                  must be an open-source licence's text, word for word apart from copyright
-//                  notices, and package.json's "license" must name it
+//   license        GitHub's licence detection for the repository at the tag must name an accepted
+//                  open-source licence
 //
 // Each tool runs in a container image pinned by digest (CodeQL from a bundle pinned by sha256),
 // with the source and build mounted read-only, and with no network apart from ClamAV's update and
@@ -30,10 +31,10 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 
 // Images are pinned by their linux/amd64 manifest digest, the image GitHub's hosted runners run.
 export const TOOLS = {
@@ -53,227 +54,41 @@ export const TOOLS = {
 };
 const CODEQL_QUERIES = "/codeql/qlpacks/codeql/javascript-queries/";
 
-// The licences accepted as open source, each matched against its SPDX template.
-const OPEN_SOURCE = ["0BSD", "AGPL-3.0-only", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "EPL-2.0", "GPL-2.0-only", "GPL-3.0-only", "ISC", "LGPL-2.1-only", "LGPL-3.0-only", "MIT", "MPL-2.0", "Unlicense", "Zlib"];
-const LICENCES = join(dirname(fileURLToPath(import.meta.url)), "licences");
-// Every file at the top of the repository whose name says it may hold licence terms must be one of
-// them, word for word. A NOTICE file, which Apache-2.0 asks to be kept with the code, may instead
-// hold attribution lines.
-const LICENCE_FILE = /licen|copying|copyright|legal|notice|patent|eula|terms/i;
-const NOTICE_FILE = /notice/i;
-// A COPYRIGHT file may instead hold copyright notices only.
-const COPYRIGHT_FILE = /copyright/i;
-
 export const BOM = "sbom.spdx.json";
 const LOCKFILE = "package-lock.json";
-// Lockfiles npm ci would read instead of package-lock.json, or that other installers read: the
-// scans read package-lock.json only, so a repository with one of these is refused.
+// Lockfiles npm would read instead of package-lock.json, or that say the app installs another way.
 const OTHER_LOCKFILES = ["npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"];
 export const REGISTRY = "https://registry.npmjs.org/";
+// CVSS thresholds, GitHub's own for security-severity.
 const HIGH = 7.0;
 const CRITICAL = 9.0;
 
+// The licences accepted as open source, by the SPDX ids GitHub's licence detection gives.
+const OPEN_SOURCE = ["0BSD", "AGPL-3.0", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "EPL-2.0", "GPL-2.0", "GPL-3.0", "ISC", "LGPL-2.1", "LGPL-3.0", "MIT", "MPL-2.0", "Unlicense", "Zlib"];
+// A copyright line whose year or holder is still a licence template's placeholder.
+const UNFILLED_NOTICE = /^\s*copyright\b.*(<(year|owner|copyright holders)>|\[(year|fullname)\])/im;
+
 class Refusal extends Error {}
 
-// The licence check compares word sequences: case, punctuation, layout and the spelling "licence"
-// don't count, and nothing else may differ from an SPDX template, apart from three things. Lines
-// that are only a copyright notice (see COPYRIGHT_NOTICE) are skipped. A template's variable parts (see
-// https://spdx.github.io/spdx-spec/v2.3/license-matching-guidelines-and-templates/) match the
-// alternatives they list; where one allows any text, such as the holder named in a disclaimer, it
-// matches at most a few words, none of them a word that could add a condition. And the heading
-// "END OF TERMS AND CONDITIONS", which some copies of a licence have and others don't, is ignored.
-const CONDITION_WORDS = new Set(["not", "no", "never", "except", "unless", "only", "may", "must", "shall", "provided", "without", "use", "sell", "resale", "commercial", "permission", "permitted", "forbid", "forbids", "prohibit", "prohibits", "prohibited"]);
-// Words that a copyright notice's holder can't contain, on top of CONDITION_WORDS.
-const NOT_A_HOLDER = new Set(["requires", "require", "required", "paid", "payment", "fee", "fees", "agreement", "reserved", "restricted", "restriction", "license", "licensed", "terms",
-  "noncommercial", "exclusively", "solely", "forbidden", "research", "academic", "evaluation", "personal", "internal", "redistribution", "distribution", "deployment", "deploy"]);
-// A copyright notice and nothing else: "Copyright", "(c)" or "©", years, and a holder, then an
-// optional "All rights reserved". It must have "(c)", "©" or a year, so a wrapped line of a
-// licence that starts with "copyright notice" isn't taken for one. The holder is at most 12 name
-// words; then optionally a comma and a company suffix, "and contributors", "and others" or "and
-// affiliates"; then optionally an <email or address>. A comma followed by anything else isn't a
-// plain notice. The templates' own placeholders, such as Apache-2.0's appendix's "[name of
-// copyright owner]", are holders too.
-const YEARS = String.raw`(?:\d{4}(?:\s*[-–]\s*(?:\d{4}|present))?(?:\s*,\s*\d{4}(?:\s*[-–]\s*\d{4})?)*|\[yyyy\]|<year>)`;
-const COPYRIGHT_NOTICE = new RegExp(String.raw`^\s*(?:copyright\s*(?:\(c\)|©)\s*(?:${YEARS},?(?:\s+|$))?|(?:copyright\s+)?(?:\(c\)|©)?\s*${YEARS},?(?:\s+|$)|(?:\(c\)|©)\s*)(.*?)\.?(?:\s+all rights reserved\.?)?\s*$`, "i");
-const HOLDER = /^(?:\[name of copyright owner\]|<(?:copyright holders|name of author|owner)>)$|^(?:[\p{L}\p{N}&'’.-]+(?:\s+[\p{L}\p{N}&'’.-]+)*)?(?:\s*,\s*(?:(?:inc|llc|ltd|corp|gmbh|s\.a)\.?(?:\s+and\s+(?:affiliates|contributors|others))?|and\s+(?:affiliates|contributors|others)))?(?:\s*<[^<>\s]+>)?$/iu;
-const ABBREVIATION = /\b(inc|ltd|co|corp|llc|jr|sr|st|bros|e\.v|b\.v|s\.a)\./gi;
-function isCopyrightNotice(line) {
-  const holder = line.match(COPYRIGHT_NOTICE)?.[1];
-  if (holder === undefined || !HOLDER.test(holder)) return false;
-  if (/[.;:!?]\s+\S/.test(holder.replace(ABBREVIATION, "$1"))) return false;
-  const words = licenceWords(holder);
-  return words.length <= 12 && !words.some((w) => CONDITION_WORDS.has(w) || NOT_A_HOLDER.has(w));
-}
-// The templates' own copyright lines, such as GPL-2.0's "Copyright (C) <year> <name of author>",
-// which are optional when matching.
-const TEMPLATE_COPYRIGHT_LINE = /^[^a-z0-9©]*(copyright\s*(\(c\)|©)|copyright\s+[[<{]?(\d|yyyy|year)|(\(c\)|©)\s*[[<{]?(\d|yyyy|year))/i;
-
-function licenceWords(text) {
-  return text.normalize("NFKC").toLowerCase().replace(/licence/g, "license").replace(/https/g, "http").split(/[^a-z0-9]+/).filter(Boolean);
-}
-
-// A template is a sequence of nodes: { word }, { alt: [sequence, ...] } (one of), { name: n } (one
-// to n words, none of them CONDITION_WORDS), and { bullet: n } (up to n short words, such as "1"
-// or "a" from "1." or "(a)").
-const words = (text) => licenceWords(text).map((word) => ({ word }));
-const sequence = (...items) => items.flatMap((i) => (typeof i === "string" ? words(i) : [i]));
-const oneOf = (...choices) => ({ alt: choices.map((c) => (typeof c === "string" ? words(c) : c)) });
-const optional = (...items) => ({ alt: [sequence(...items), []] });
-const holder = { name: 10 };
-// The variable parts the templates use, by their "match" pattern; any other stops the check, so a
-// new template has to be looked at before it is used.
-const VARIABLES = {
-  ".+": [holder],
-  ".*": [optional(holder)],
-  ".{0,20}": [{ bullet: 3 }],
-  ".{54,64}": [{ name: 14 }],
-  "()|( of the theme)": [optional("of the theme")],
-  "(BSD Zero[ -]Clause|Zero[ -]Clause BSD)( License)?( \\(0BSD\\))?": [oneOf("bsd zero clause", "zero clause bsd"), optional("license"), optional("0bsd")],
-  "(SOFTWARE)|(THEME)": [oneOf("software", "theme")],
-  "(The )?ISC License( \\(ISC[L]?\\))?:?": [optional("the"), ...words("isc license"), optional(oneOf("isc", "iscl"))],
-  "(To obtain permission, contact .*)?": [optional("to obtain permission contact", holder)],
-  ",|": [],
-  "EXPRESS(ED)?": [oneOf("express", "expressed")],
-};
-const BSD_CLAUSE_3 = [oneOf(
-  sequence("the name of", holder, "may not"),
-  sequence("neither the", oneOf("name", "names"), "of", holder, "nor the names of", oneOf("its", "their", "any"), "contributors may"),
-  sequence("neither the name of", holder, "nor the names of its authors and contributors may"),
-  sequence("neither the name of", holder, "nor the names of", optional("specific"), "contributors may"),
-  sequence("neither the name", holder, "nor the names of contributors may"),
-  sequence("the names of", oneOf("its", "any", "the"), "contributors may not"),
-  sequence("none of the names of", holder, "and any contributors may"),
-  sequence("neither my name", holder, "nor the names of contributors to this code may"),
-  sequence("neither name of copyright holders nor the names of its contributors may"),
-)];
-const END_OF_TERMS = licenceWords("end of terms and conditions");
-
-function withoutEndOfTerms(nodes) {
-  const out = [];
-  for (const node of nodes) {
-    out.push(node.alt ? { alt: node.alt.map(withoutEndOfTerms) } : node);
-    const tail = out.slice(-END_OF_TERMS.length);
-    if (tail.length === END_OF_TERMS.length && tail.every((n, i) => n.word === END_OF_TERMS[i])) out.length -= END_OF_TERMS.length;
-  }
-  return out;
-}
-
-function variable(name, match) {
-  if (name === "organizationClause3") return BSD_CLAUSE_3;
-  if (match in VARIABLES) return VARIABLES[match];
-  const choices = match.replace(/\\s\+/g, " ");
-  if (/^[A-Za-z ]*(\|[A-Za-z ]*)+$/.test(choices)) return [oneOf(...choices.split("|"))];
-  throw new Error(`The licence templates have a variable part not handled here: ${name}, ${match}`);
-}
-
-function parseTemplate(template) {
-  const stack = [[]];
-  // The template's own copyright lines are optional, as a copy's are skipped.
-  const lines = template.split("\n").map((l) => (TEMPLATE_COPYRIGHT_LINE.test(l) ? `<<beginOptional>>${l}<<endOptional>>` : l));
-  for (const part of lines.join("\n").split(/(<<beginOptional>>|<<endOptional>>|<<var;.*?">>)/)) {
-    if (part === "<<beginOptional>>") stack.push([]);
-    else if (part === "<<endOptional>>") stack.at(-2).push({ alt: [stack.pop(), []] });
-    else if (part.startsWith("<<var;")) {
-      const name = part.match(/name="([^"]*)"/)[1];
-      // A copyright notice, with the word "Copyright" before it when there is one: skipped.
-      if (name === "copyright") { if (stack.at(-1).at(-1)?.word === "copyright") stack.at(-1).pop(); }
-      else stack.at(-1).push(...variable(name, part.match(/match="(.*)">>$/)[1]));
-    } else stack.at(-1).push(...words(part));
-  }
-  if (stack.length !== 1) throw new Error("A licence template's optional parts don't balance.");
-  return withoutEndOfTerms(stack[0]);
-}
-
-function licenceTokens(text) {
-  const kept = text.split("\n").filter((l) => !isCopyrightNotice(l)).join("\n");
-  return withoutEndOfTerms(words(kept)).map((n) => n.word);
-}
-
-// Walks the template once, keeping every position in the text that the nodes so far can end at,
-// so a long licence is checked in linear time.
-function advance(nodes, positions, tokens) {
-  for (const node of nodes) {
-    if (positions.size === 0) break;
-    const next = new Set();
-    if (node.word) {
-      for (const p of positions) if (tokens[p] === node.word) next.add(p + 1);
-    } else if (node.alt) {
-      for (const choice of node.alt) for (const p of advance(choice, positions, tokens)) next.add(p);
-    } else if (node.name) {
-      for (const p of positions) {
-        for (let k = 0; k < node.name && p + k < tokens.length && !CONDITION_WORDS.has(tokens[p + k]); k++) next.add(p + k + 1);
-      }
-    } else {
-      for (const p of positions) {
-        next.add(p);
-        for (let k = 0; k < node.bullet && /^[a-z0-9]{1,4}$/.test(tokens[p + k] ?? ""); k++) next.add(p + k + 1);
-      }
-    }
-    positions = next;
-  }
-  return positions;
-}
-
-const matchesTemplate = (nodes, tokens) => advance(nodes, new Set([0]), tokens).has(tokens.length);
-
-let templates;
-function licenceTemplates() {
-  templates ??= OPEN_SOURCE.map((id) => ({ id, nodes: parseTemplate(readFileSync(join(LICENCES, `${id}.template.txt`), "utf8")) }));
-  return templates;
-}
-
-// Letters outside ASCII, outside copyright notices: small capitals and other look-alikes aren't
-// letters to the word comparison, so a sentence written in them would be invisible to it.
-const hasForeignLetters = (text) => /[^\x00-\x7f]/.test(text.split("\n").filter((l) => !isCopyrightNotice(l)).join("\n").replace(/[^\p{L}\p{N}\p{M}]/gu, ""));
-
-// package.json's "license": one SPDX id, or several joined by OR, optionally in parentheses.
-function declaredLicences(source) {
-  const path = join(source, "package.json");
-  const declared = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")).license : undefined;
-  return typeof declared === "string" ? declared.replace(/^\((.*)\)$/, "$1").split(/\s+OR\s+/).map((id) => id.trim()) : [];
-}
-
-export function checkLicence(dir, kitCommit) {
-  const files = {};
-  const notices = [];
+// GitHub's answer for the repository's licence at the tag (GET /repos/{owner}/{repo}/license?ref=),
+// or null when it found no licence file. GitHub compares the file with the known licences' texts;
+// "NOASSERTION" means it matched none of them closely.
+export function readLicence(answer) {
   const problems = [];
-  for (const name of readdirSync(dir).sort()) {
-    if (!LICENCE_FILE.test(name)) continue;
-    const path = join(dir, name);
-    if (!lstatSync(path).isFile()) {
-      problems.push(`${name}: a licence must be a file, not a folder or a symbolic link.`);
-      continue;
-    }
-    const text = readFileSync(path, "utf8");
-    if (hasForeignLetters(text)) {
-      problems.push(`${name}: has letters outside ASCII, which the licence check can't compare.`);
-      continue;
-    }
-    const tokens = licenceTokens(text);
-    const match = licenceTemplates().find((t) => matchesTemplate(t.nodes, tokens));
-    if (match) files[name] = match.id;
-    else if (COPYRIGHT_FILE.test(name)) {
-      if (text.split("\n").every((l) => !l.trim() || isCopyrightNotice(l))) files[name] = "COPYRIGHT";
-      else problems.push(`${name}: a COPYRIGHT file holds copyright notices only, one to a line.`);
-    } else if (NOTICE_FILE.test(name)) notices.push({ name, text });
-    else problems.push(`${name}: not the text of an accepted open-source licence (${OPEN_SOURCE.join(", ")}), word for word, apart from copyright notices.`);
-  }
-  const ids = [...new Set(Object.values(files))].filter((id) => id !== "COPYRIGHT").sort();
-  for (const { name, text } of notices) {
-    if (!ids.includes("Apache-2.0")) problems.push(`${name}: a NOTICE file is kept only with an Apache-2.0 licence; it isn't a licence text either.`);
-    else if (licenceWords(text).some((w) => CONDITION_WORDS.has(w) || NOT_A_HOLDER.has(w))) problems.push(`${name}: a NOTICE file holds attribution only, without words such as "not", "only" or "requires".`);
-    else files[name] = "NOTICE";
-  }
-  if (ids.length === 0 && problems.length === 0) problems.push("No licence file (such as LICENSE, LICENCE or COPYING) at the top of the repository.");
-  const declared = declaredLicences(dir);
-  if (ids.length && declared.sort().join() !== ids.join()) {
-    problems.push(`package.json's "license" must be ${ids.length === 1 ? `"${ids[0]}"` : `"(${ids.join(" OR ")})"`}, the licence${ids.length === 1 ? "" : "s"} found, not ${declared.length ? `"${declared.join(" OR ")}"` : "missing"}.`);
-  }
-  return { scan: { tool: "App Kit license check", version: kitCommit, on: ["source"], passed: problems.length === 0, files }, problems };
+  const id = answer?.license?.spdx_id;
+  if (!answer) problems.push("The repository has no licence file GitHub recognises at its top folder. Add a LICENSE file holding an open-source licence's text.");
+  else if (id === "NOASSERTION" || !id) problems.push(`${answer.path}: GitHub doesn't recognise its text as a known licence. Use the licence's own text, and put anything else in another file.`);
+  else if (!OPEN_SOURCE.includes(id)) problems.push(`${answer.path}: ${id} isn't one of the accepted open-source licences (${OPEN_SOURCE.join(", ")}).`);
+  else if (UNFILLED_NOTICE.test(Buffer.from(answer.content ?? "", "base64").toString("utf8"))) problems.push(`${answer.path}: fill in the year and owner in its copyright line.`);
+  const scan = { tool: "GitHub license detection", on: ["source"], passed: problems.length === 0 };
+  if (answer) Object.assign(scan, { license: id ?? "NOASSERTION", file: answer.path });
+  return { scan, problems };
 }
 
 // clamscan's output: its --version line, the files it found something in, and its summary.
-export function readClamav(text) {
+// ClamAV counts every file it opened, and leaves out empty ones, so fewer than the build's
+// non-empty files means some went unscanned.
+export function readClamav(text, expected) {
   const version = text.match(/^ClamAV ([\d.]+)\/(\d+)\//m);
   // The summary is the last thing clamscan prints; a file name with a line break in it can't stand in for it.
   const scanned = [...text.matchAll(/^Scanned files: (\d+)$/gm)].at(-1);
@@ -281,6 +96,7 @@ export function readClamav(text) {
   if (!version || !scanned || !infected) throw new Error(`ClamAV's output wasn't understood:\n${text}`);
   const problems = text.split("\n").filter((l) => l.endsWith(" FOUND")).map((l) => l.replace(/^\/scan\//, ""));
   const found = Number(infected[1]);
+  if (Number(scanned[1]) < expected) problems.push(`ClamAV scanned ${scanned[1]} of the build's ${expected} files.`);
   return {
     scan: { ...TOOLS.clamav, version: version[1], database: Number(version[2]), on: ["build"], passed: found === 0 && problems.length === 0, files: Number(scanned[1]), found },
     problems,
@@ -315,43 +131,88 @@ const installedName = (path) => path.match(INSTALLED_NAME)[1];
 // "node_modules/a/node_modules/@s/b", and "" (the app itself) for "node_modules/@s/b".
 const parentPath = (path) => path.slice(0, Math.max(0, path.length - `/node_modules/${installedName(path)}`.length));
 
+// A folder of the repository that a package is kept in, such as "vendor/gallery-client".
+const FOLDER_PART = String.raw`(?!node_modules(?:/|$))[a-zA-Z0-9@_-][a-zA-Z0-9@._-]*`;
+const FOLDER = new RegExp(`^${FOLDER_PART}(/${FOLDER_PART})*$`);
+
 // Ties every package the build installs to the package OSV-Scanner checks under its name and
 // version. Each comes from the public npm registry at the address for that name and version, with
 // exactly the integrity the registry gives it: npm accepts a tarball matching any one of several
 // hashes, so a second hash would let another tarball in. A package bundled inside another
 // (inBundle) has no address or integrity of its own, and must sit in a package from the registry
-// whose own manifest bundles it, so it can only come out of that package's tarball.
+// whose own manifest bundles it, so it can only come out of that package's tarball. A package may
+// also be a folder of the repository (a "file:" dependency on a folder), which npm links to: its
+// code is scanned with the rest of the source.
+//
+// Returns the lockfile's accepted entries, rewritten with only the fields the scans need. The
+// scanners read that copy: they match JSON keys whatever their case, so a "Version" beside a
+// "version" would show them another package than the one npm installs.
 export async function checkLockfile(source, lookup = registryManifest) {
   const problems = [];
   for (const other of OTHER_LOCKFILES) {
     if (existsSync(join(source, other))) problems.push(`${other}: only package-lock.json is read by the scans; remove ${other}.`);
   }
+  const accepted = new Map(); // lockfile path -> the fields the scans need
+  const folders = [];
+  let mirrored = false;
+  const result = (packages) => ({
+    problems: problems.sort(), packages, folders: folders.sort(),
+    names: new Set([...accepted].map(([path, e]) => `${installedName(path)}@${e.version}`)),
+    lock: { name: "app", version: "0.0.0", lockfileVersion: 3, requires: true, packages: { "": { name: "app", version: "0.0.0" }, ...Object.fromEntries(accepted) } },
+  });
+  if (!existsSync(join(source, LOCKFILE))) {
+    problems.push(`The repository has no ${LOCKFILE} at its top folder. Run npm install there and commit it. A release is built with npm, so a yarn, pnpm or bun project needs npm's lockfile, and an app in a subfolder needs its own repository.`);
+    return result(0);
+  }
   const lock = JSON.parse(readFileSync(join(source, LOCKFILE), "utf8"));
   if (!(lock.lockfileVersion >= 2) || typeof lock.packages !== "object") {
-    return { problems: [...problems, `${LOCKFILE} is lockfileVersion ${lock.lockfileVersion}; run npm install with npm 7 or later to write version 2 or 3.`], packages: 0 };
+    problems.push(`${LOCKFILE} is lockfileVersion ${lock.lockfileVersion}; run npm install with npm 7 or later to write version 2 or 3.`);
+    return result(0);
   }
   const registryPaths = new Map(); // lockfile path -> name@version, for packages from the registry
   const bundled = [];
+  const linked = new Set(Object.values(lock.packages).filter((e) => e.link === true).map((e) => e.resolved));
   for (const [path, entry] of Object.entries(lock.packages)) {
     if (path === "") continue;
+    // npm installs what a package's own npm-shrinkwrap.json names, from any address, when its
+    // entry has this.
+    if (entry.hasShrinkwrap !== undefined) { problems.push(`${path}: carries its own npm-shrinkwrap.json, whose packages this lockfile doesn't list. Use a version of the package without one.`); continue; }
+    if (FOLDER.test(path)) {
+      const folder = join(source, path);
+      if (!linked.has(path)) problems.push(`${path}: a folder no dependency links to; remove it from ${LOCKFILE} by running npm install.`);
+      else if (entry.resolved !== undefined || entry.integrity !== undefined || entry.link !== undefined) problems.push(`${path}: a folder of the repository, but has its own resolved, integrity or link.`);
+      else if (!existsSync(join(folder, "package.json"))) problems.push(`${path}: the repository has no package.json there. Commit the whole folder; a .gitignore rule may leave part of it out.`);
+      else folders.push(path);
+      continue;
+    }
     if (!LOCKFILE_KEY.test(path)) { problems.push(`${path}: not a node_modules/<package name> path, with a name by npm's rules, which is the only kind npm ci installs from the registry.`); continue; }
-    if (entry.link) { problems.push(`${path}: a link to a folder (a workspace or file: dependency), not a package from the registry.`); continue; }
+    if (entry.link) {
+      if (!FOLDER.test(entry.resolved ?? "") || !Object.hasOwn(lock.packages, entry.resolved)) problems.push(`${path}: links to ${entry.resolved}, which isn't a plain folder of this repository.`);
+      continue;
+    }
+    if (typeof entry.version !== "string" || !VERSION.test(entry.version)) { problems.push(`${path}: its version isn't a plain semantic version.`); continue; }
     if (entry.inBundle) {
       if (entry.resolved !== undefined || entry.integrity !== undefined) { problems.push(`${path}: bundled in another package, but has its own resolved or integrity, so npm would download it.`); continue; }
       let top = path;
       while (parentPath(top) && lock.packages[parentPath(top)].inBundle) top = parentPath(top);
       bundled.push({ path, bundler: parentPath(top), name: installedName(top) });
+      accepted.set(path, { version: entry.version, inBundle: true, ...(entry.dev === true && { dev: true }) });
       continue;
     }
     // The name OSV-Scanner and the bill of materials record must be the one npm installs, so an
     // alias (a "name" other than the key's) isn't accepted.
     const name = installedName(path);
-    if (entry.name !== undefined && entry.name !== name) { problems.push(`${path}: named ${entry.name}, not ${name} as its path says; aliases aren't accepted.`); continue; }
-    if (typeof entry.version !== "string" || !VERSION.test(entry.version)) { problems.push(`${path}: its version isn't a plain semantic version.`); continue; }
+    if (entry.name !== undefined && entry.name !== name) { problems.push(`${path}: named ${entry.name}, not ${name} as its path says; aliases aren't accepted. "npm ls ${name}" shows which package brings it in; upgrade or replace that one.`); continue; }
     const expected = `${REGISTRY}${name}/-/${name.split("/").pop()}-${entry.version}.tgz`;
-    if (entry.resolved !== expected) { problems.push(`${path}: resolved from ${entry.resolved ?? "nowhere"}, not ${expected}.`); continue; }
+    if (entry.resolved !== expected) {
+      const tarball = /^(file:|https:\/\/gallery\.apps\.cirro\.bio\/).*\.tgz$/.test(entry.resolved) ? " Unpack the tarball into a folder of the repository and depend on the folder: see \"The gallery client\" in docs/publishing-gallery-apps.md." : "";
+      problems.push(`${path}: resolved from ${entry.resolved ?? "nowhere"}, not ${expected}.${tarball}`);
+      if (!tarball && entry.resolved?.startsWith?.("https:")) mirrored = true;
+      continue;
+    }
     if (typeof entry.integrity !== "string" || /\s/.test(entry.integrity)) { problems.push(`${path}: its integrity must be one hash.`); continue; }
     registryPaths.set(path, { name, version: entry.version, integrity: entry.integrity });
+    accepted.set(path, { version: entry.version, resolved: entry.resolved, integrity: entry.integrity, ...(entry.dev === true && { dev: true }) });
   }
 
   const manifests = new Map(); // name@version -> the registry's manifest, once its integrity matched
@@ -382,7 +243,38 @@ export async function checkLockfile(source, lookup = registryManifest) {
     const names = list === true ? Object.keys(manifest.dependencies ?? {}) : Array.isArray(list) ? list : [];
     if (!names.includes(b.name)) problems.push(`${b.path}: marked as bundled, but ${b.bundler ? `${b.bundler} doesn't bundle ${b.name} in the registry's manifest` : "the app itself bundles nothing"}.`);
   }
-  return { problems: problems.sort(), packages: unique.size };
+  if (mirrored) problems.push(`If these addresses are a mirror's, delete ${LOCKFILE} and node_modules and run npm install --registry=${REGISTRY}`);
+  return result(unique.size);
+}
+
+// Compares what npm ci put in node_modules with the lockfile: every package installed must be one
+// the lockfile lists at that path, with that version. A package's tarball can bundle others, whose
+// versions only its files show. Packages listed but not installed are other platforms' or optional.
+export function checkInstalled(source) {
+  const { packages } = JSON.parse(readFileSync(join(source, LOCKFILE), "utf8"));
+  const problems = [];
+  const visit = (folder) => {
+    if (!existsSync(join(source, folder))) return;
+    for (const entry of readdirSync(join(source, folder), { withFileTypes: true })) {
+      if (entry.name.startsWith(".")) continue; // npm's own .bin and .package-lock.json
+      const path = `${folder}/${entry.name}`;
+      if (entry.name.startsWith("@") && entry.isDirectory()) { visit(path); continue; }
+      const listed = Object.hasOwn(packages, path) ? packages[path] : undefined;
+      if (entry.isSymbolicLink()) {
+        const target = resolve(dirname(join(source, path)), readlinkSync(join(source, path)));
+        if (!listed?.link || target !== resolve(source, listed.resolved)) problems.push(`${path}: a link the lockfile doesn't list.`);
+        continue;
+      }
+      const manifest = join(source, path, "package.json");
+      const { name, version } = existsSync(manifest) ? JSON.parse(readFileSync(manifest, "utf8")) : {};
+      if (!listed || listed.link || version !== listed.version || name !== installedName(path)) {
+        problems.push(`${path}: ${name}@${version} is installed, and the lockfile lists ${listed ? `${installedName(path)}@${listed.version}` : "nothing there"}.`);
+      }
+      visit(`${path}/node_modules`);
+    }
+  };
+  visit("node_modules");
+  return problems.sort();
 }
 
 const noSeverities = () => ({ critical: 0, high: 0, lower: 0, unknown: 0 });
@@ -403,14 +295,18 @@ function advisorySeverity(group, vulnerabilities) {
 // osv-scanner's JSON (with --all-packages). Every package in the lockfile counts, dev
 // dependencies too: a bundler copies whatever the app imports into the build, wherever
 // package.json lists it. Packages and advisories are counted by group, but none is exempt.
-export function readOsv(report) {
+// `names` holds the name@version of every package checkLockfile accepted: the scan fails unless
+// OSV-Scanner looked at exactly those.
+export function readOsv(report, names) {
   const packages = { production: 0, dev: 0 };
   const advisories = { production: noSeverities(), dev: noSeverities() };
   const problems = [];
+  const scanned = new Set();
   for (const result of report.results ?? []) {
     for (const p of result.packages ?? []) {
       const group = (p.dependency_groups ?? []).includes("dev") ? "dev" : "production";
       packages[group] += 1;
+      scanned.add(`${p.package.name}@${p.package.version}`);
       for (const advisory of p.groups ?? []) {
         const severity = advisorySeverity(advisory, p.vulnerabilities ?? []);
         advisories[group][severity] += 1;
@@ -420,6 +316,8 @@ export function readOsv(report) {
       }
     }
   }
+  for (const id of names) if (!scanned.has(id)) problems.push(`${id}: OSV-Scanner didn't check it.`);
+  for (const id of scanned) if (!names.has(id)) problems.push(`${id}: OSV-Scanner checked it, but the lockfile check didn't accept it.`);
   return { scan: { ...TOOLS.osv, on: ["lockfile"], passed: problems.length === 0, lockfile: LOCKFILE, packages, advisories }, problems };
 }
 
@@ -529,11 +427,14 @@ function runClamav(build, work) {
   chmodSync(db, 0o777);
   docker(["--entrypoint", "sh", "-v", `${db}:/db`, TOOLS.clamav.image, "-c", "cp /var/lib/clamav/*.cvd /db/ && freshclam --datadir=/db --quiet --stdout"]);
   return docker(["--network", "none", "--entrypoint", "sh", "-v", `${db}:/db:ro`, "-v", `${build}:/scan:ro`, TOOLS.clamav.image, "-c",
-    "clamscan --database=/db --version; clamscan --database=/db --recursive --infected --alert-exceeds-max=yes --alert-encrypted=yes --stdout /scan"], [0, 1]);
+    "clamscan --database=/db --version; clamscan --database=/db --recursive --infected --alert-exceeds-max=yes --alert-encrypted=yes --max-dir-recursion=10000 --stdout /scan"], [0, 1]);
 }
 
-function runOsv(source, config) {
-  return docker(["-v", `${source}:/src:ro`, "-v", `${config}:/config:ro`, TOOLS.osv.image,
+const nonEmptyFiles = (dir) => readdirSync(dir, { withFileTypes: true, recursive: true })
+  .filter((e) => e.isFile() && statSync(join(e.parentPath ?? e.path, e.name)).size > 0).length;
+
+function runOsv(lockfile, config) {
+  return docker(["-v", `${lockfile}:/src:ro`, "-v", `${config}:/config:ro`, TOOLS.osv.image,
     "scan", "source", "--config", "/config/osv-scanner.toml", "--lockfile", `/src/${LOCKFILE}`, "--format", "json", "--all-packages", "--verbosity", "error"], [0, 1]);
 }
 
@@ -543,8 +444,8 @@ function runGitleaks(dir, config) {
     "--redact", "--no-banner", "--log-level", "error", "--exit-code", "0", "--report-format", "json", "--report-path", "-"]);
 }
 
-function runSyft(source, config, name, version) {
-  return docker(["--network", "none", "-e", "SYFT_CHECK_FOR_APP_UPDATE=false", "-v", `${source}:/src:ro`, "-v", `${config}:/config:ro`, TOOLS.syft.image,
+function runSyft(lockfile, config, name, version) {
+  return docker(["--network", "none", "-e", "SYFT_CHECK_FOR_APP_UPDATE=false", "-v", `${lockfile}:/src:ro`, "-v", `${config}:/config:ro`, TOOLS.syft.image,
     "scan", `file:/src/${LOCKFILE}`, "--config", "/config/syft.yaml", "--output", "spdx-json", "--source-name", name, "--source-version", version, "--quiet"]);
 }
 
@@ -575,13 +476,12 @@ const CONFIG = {
   "syft.yaml": "check-for-app-update: false\njavascript:\n  include-dev-dependencies: true\n  search-remote-licenses: false\n",
 };
 
-export async function scanRelease({ source, build, out, name, version, kitCommit }) {
-  for (const [flag, value] of Object.entries({ source, build, out, name, version, "kit-commit": kitCommit })) {
+export async function scanRelease({ source, build, out, name, version, license }) {
+  for (const [flag, value] of Object.entries({ source, build, out, name, version, license })) {
     if (!value) throw new Refusal(`--${flag} is required.`);
   }
   source = resolve(source);
   build = resolve(build);
-  if (!existsSync(join(source, "package-lock.json"))) throw new Refusal("The repository has no package-lock.json, which npm ci and the dependency scan need.");
   mkdirSync(out, { recursive: true });
   const work = mkdtempSync(join(tmpdir(), "scan-release-"));
   const config = join(work, "config");
@@ -591,18 +491,22 @@ export async function scanRelease({ source, build, out, name, version, kitCommit
   let results;
   try {
     const lockfile = await checkLockfile(source);
-    const dependencies = readOsv(JSON.parse(runOsv(source, config)));
+    const accepted = join(work, "lockfile");
+    mkdirSync(accepted);
+    writeFileSync(join(accepted, LOCKFILE), JSON.stringify(lockfile.lock, null, 2));
+    // OSV-Scanner exits with an error when a lockfile names no packages.
+    const dependencies = readOsv(lockfile.names.size ? JSON.parse(runOsv(accepted, config)) : {}, lockfile.names);
     dependencies.problems.unshift(...lockfile.problems);
-    Object.assign(dependencies.scan, { registry: REGISTRY, passed: dependencies.problems.length === 0 });
+    Object.assign(dependencies.scan, { registry: REGISTRY, folders: lockfile.folders, passed: dependencies.problems.length === 0 });
     const codeql = await runCodeql(source, work);
     results = {
-      malware: readClamav(runClamav(build, work)),
+      malware: readClamav(runClamav(build, work), nonEmptyFiles(build)),
       dependencies,
       secrets: readGitleaks({ source: JSON.parse(runGitleaks(source, config)), build: JSON.parse(runGitleaks(build, config)) }),
       code: readCodeql(codeql.sarif, codeql.queries, sourceFiles(source)),
-      license: checkLicence(source, kitCommit),
+      license: readLicence(JSON.parse(readFileSync(license, "utf8"))),
     };
-    const bom = runSyft(source, config, name, version);
+    const bom = runSyft(accepted, config, name, version);
     JSON.parse(bom);
     writeFileSync(join(out, BOM), bom);
   } finally {
@@ -626,17 +530,19 @@ function parseArgs(argv) {
 async function main() {
   try {
     const argv = process.argv.slice(2);
-    if (argv[0] === "lockfile") {
+    if (argv[0] === "lockfile" || argv[0] === "installed") {
       const { source } = parseArgs(argv.slice(1));
-      if (!source) throw new Refusal("Usage: scan_release.mjs lockfile --source <repository>");
-      const { problems, packages } = await checkLockfile(source);
+      if (!source) throw new Refusal(`Usage: scan_release.mjs ${argv[0]} --source <repository>`);
+      const { problems, packages, folders } = argv[0] === "lockfile" ? await checkLockfile(source) : { problems: checkInstalled(source) };
       for (const p of problems) console.log(`- ${p.replace(/[\u0000-\u001f\u007f]/g, "?")}`);
-      console.log(problems.length ? `${LOCKFILE}: ${problems.length} problems.` : `${LOCKFILE}: ${packages} packages, all from the registry.`);
+      if (problems.length) console.log(`${problems.length} problems.`);
+      else if (argv[0] === "installed") console.log(`node_modules holds only what ${LOCKFILE} lists.`);
+      else console.log(`${LOCKFILE}: ${packages} packages from the registry, ${folders.length} from folders of the repository.`);
       process.exit(problems.length ? 1 : 0);
     }
     const results = await scanRelease(parseArgs(argv));
     console.log("| Scan | Tool | Result |\n| --- | --- | --- |");
-    for (const [key, r] of Object.entries(results)) console.log(`| ${key} | ${r.scan.tool} ${r.scan.version} | ${r.scan.passed ? "passed" : "failed"} |`);
+    for (const [key, r] of Object.entries(results)) console.log(`| ${key} | ${[r.scan.tool, r.scan.version].filter(Boolean).join(" ")} | ${r.scan.passed ? "passed" : "failed"} |`);
     const failed = Object.entries(results).filter(([, r]) => !r.scan.passed);
     for (const [key, r] of failed) {
       console.log(`\n${key}:`);

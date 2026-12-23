@@ -1,4 +1,4 @@
-// Tests for scan_release.mjs's licence and lockfile checks and its reading of each tool's output.
+// Tests for scan_release.mjs's lockfile checks and its reading of each tool's output.
 // Running the tools themselves needs Docker; docs/publishing-gallery-apps.md says how. Run: node --test tools/
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -6,14 +6,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkLicence, checkLockfile, readClamav, readCodeql, readGitleaks, readOsv, REGISTRY, sourceFiles } from "./scan_release.mjs";
-
-// A licence's text from its SPDX template: each variable part as the template gives it, and the
-// optional parts kept.
-const licenceText = (id) => readFileSync(new URL(`./licences/${id}.template.txt`, import.meta.url), "utf8")
-  .replace(/<<var;.*?original="(.*?)";match=.*?">>/g, "$1")
-  .replace(/<<(begin|end)Optional>>/g, "");
-const mit = licenceText("MIT").replace("Copyright (c) <year> <copyright holders>", "Copyright (c) 2026 Example Lab");
+import { checkInstalled, checkLockfile, readClamav, readCodeql, readGitleaks, readLicence, readOsv, REGISTRY, sourceFiles } from "./scan_release.mjs";
 
 function repository(files) {
   const dir = mkdtempSync(join(tmpdir(), "repo-"));
@@ -24,90 +17,23 @@ function repository(files) {
   return dir;
 }
 
-// A repository with these files, and package.json's "license".
-const licensed = (license, files) => repository({ "package.json": JSON.stringify({ name: "app", license }), ...files });
+// GitHub's answer for a repository's licence (GET /repos/{owner}/{repo}/license).
+const detected = (id, text = "") => ({ path: "LICENSE", license: { spdx_id: id }, content: Buffer.from(text).toString("base64") });
 
-test("accepts the gallery app template's LICENSE as MIT, placeholders and all", () => {
+test("accepts an open-source licence GitHub detects, whoever holds the copyright", () => {
+  const { scan, problems } = readLicence(detected("MIT", "The MIT License (MIT)\n\nCopyright (c) 2026 Institute of Cancer Research, Example Lab"));
+  assert.deepEqual(problems, []);
+  assert.deepEqual(scan, { tool: "GitHub license detection", on: ["source"], passed: true, license: "MIT", file: "LICENSE" });
+  assert.equal(readLicence(detected("Apache-2.0", "Copyright [yyyy] [name of copyright owner]")).scan.passed, true);
+});
+
+test("refuses no licence, an unknown or closed one, and the template's with nothing filled in", () => {
+  assert.match(readLicence(null).problems[0], /no licence file/);
+  assert.match(readLicence(detected("NOASSERTION")).problems[0], /doesn't recognise/);
+  assert.match(readLicence(detected("CC-BY-NC-4.0")).problems[0], /isn't one of the accepted/);
   const template = readFileSync(new URL("../templates/gallery-app/repository/LICENSE", import.meta.url), "utf8");
-  const { scan, problems } = checkLicence(licensed("MIT", { LICENSE: template }), "x");
-  assert.deepEqual(problems, []);
-  assert.deepEqual(scan.files, { LICENSE: "MIT" });
-});
-
-test("accepts each open-source licence's text, laid out any way, with its own copyright notices", () => {
-  const markdown = `# MIT License\n${mit.replace(/^MIT License\n/, "").replace(/, /g, ",\n  ").replace(/"AS IS"/, "**“AS IS”**")}`;
-  const { scan, problems } = checkLicence(licensed("(MIT OR Apache-2.0)", { "LICENSE.md": markdown, "LICENSE-APACHE": licenceText("Apache-2.0") }), "abc123");
-  assert.deepEqual(problems, []);
-  assert.equal(scan.passed, true);
-  assert.deepEqual(scan.files, { "LICENSE-APACHE": "Apache-2.0", "LICENSE.md": "MIT" });
-  assert.deepEqual(scan.on, ["source"]);
-  assert.equal(scan.version, "abc123");
-  for (const id of ["0BSD", "AGPL-3.0-only", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "EPL-2.0", "GPL-2.0-only", "GPL-3.0-only", "ISC", "LGPL-2.1-only", "LGPL-3.0-only", "MPL-2.0", "Unlicense", "Zlib"]) {
-    assert.deepEqual(checkLicence(licensed(id, { COPYING: licenceText(id) }), "x").problems, [], id);
-  }
-  const bsd = licenceText("BSD-3-Clause").replace("Neither the name of the copyright holder", "Neither the name of Example Lab");
-  assert.equal(checkLicence(licensed("BSD-3-Clause", { LICENSE: bsd }), "x").scan.passed, true);
-  for (const notice of ["Copyright (c) 2019-2026 Example Lab, Inc. All rights reserved.", "Copyright 2026 Søren Ågård <soren@example.org>", "© 2024, 2026 The Example Authors.", "Copyright (c) 2026 Example Lab GmbH", "Copyright 2026 Example Lab, and contributors", "Copyright (c) 2009 The Go Authors. All rights reserved.", "Copyright (c) Meta Platforms, Inc. and affiliates.", "Copyright (C) 2026 Example Lab, Inc. <https://example.org/>"]) {
-    assert.deepEqual(checkLicence(licensed("MIT", { LICENSE: mit.replace("Copyright (c) 2026 Example Lab", notice) }), "x").problems, [], notice);
-  }
-  const apache = checkLicence(licensed("Apache-2.0", { LICENSE: licenceText("Apache-2.0"), NOTICE: "Example Viewer\nCopyright 2026 Example Lab\n\nThis product includes software developed by Example Lab.\n" }), "x");
-  assert.deepEqual(apache.problems, []);
-  assert.deepEqual(apache.scan.files, { LICENSE: "Apache-2.0", NOTICE: "NOTICE" });
-});
-
-test("refuses a licence with a word added, and any licence file that isn't one", () => {
-  const refused = (files, license = "MIT") => checkLicence(licensed(license, files), "x");
-  assert.match(refused({ "README.md": "# App" }).problems[0], /No licence file/);
-  assert.equal(refused({ LICENSE: "Copyright 2026 Example Lab. All rights reserved. Do not copy." }).scan.passed, false);
-  assert.equal(refused({ LICENSE: `${mit}\nYou may not sell the Software.\n` }).scan.passed, false);
-  assert.equal(refused({ LICENSE: `You may not sell the Software.\n${mit}` }).scan.passed, false);
-  assert.equal(refused({ LICENSE: mit.replace("Example Lab", "Example Lab. Commercial use is not permitted.") }).scan.passed, false);
-  assert.equal(refused({ LICENSE: mit.replace("Example Lab", "Example Lab. Any redistribution requires a paid agreement with Example Lab, and all rights to deploy are reserved.") }).scan.passed, false);
-  assert.equal(refused({ LICENSE: mit.replace("Copyright (c) 2026 Example Lab", "Copyright (c) 2026 Example Lab\nCopyright (c) 2026 Acme, whose resale terms apply") }).scan.passed, false);
-  assert.equal(refused({ LICENSE: mit.replace("THE AUTHORS OR COPYRIGHT HOLDERS", "THE AUTHORS, WHO FORBID RESALE,") }).scan.passed, false);
-  // A holder followed by a comma and anything but a company suffix isn't a plain notice.
-  for (const holder of ["Acme, noncommercial academic research exclusively, redistribution forbidden", "Acme, for use on Tuesdays", "Acme (see below)", "Acme <a b>", "<free for hobbyists>", "[see TERMS]", "Acme <x>, Inc"]) {
-    assert.equal(refused({ LICENSE: mit.replace("Copyright (c) 2026 Example Lab", `Copyright (c) 2026 ${holder}`) }).scan.passed, false, holder);
-  }
-  const commonsClause = "\n\"Commons Clause\" License Condition v1.0\n\nWithout limiting other conditions in the License, the grant of rights under the License will not include, and the License does not grant to you, the right to Sell the Software.\n";
-  assert.equal(refused({ LICENSE: licenceText("Apache-2.0") + commonsClause }, "Apache-2.0").scan.passed, false);
-  const beside = refused({ LICENSE: mit, "LICENSE.proprietary": "All rights reserved." });
-  assert.equal(beside.scan.passed, false);
-  assert.deepEqual(beside.scan.files, { LICENSE: "MIT" });
-  assert.match(beside.problems[0], /^LICENSE\.proprietary: not the text/);
-});
-
-test("refuses a sentence in look-alike letters, which the word comparison can't see", () => {
-  const smallCapitals = "ʏᴏᴜ ᴍᴀʏ ɴᴏᴛ sᴇʟʟ ᴛʜᴇ sᴏꜰᴛᴡᴀʀᴇ.";
-  assert.match(checkLicence(licensed("MIT", { LICENSE: `${mit}\n${smallCapitals}\n` }), "x").problems[0], /letters outside ASCII/);
-});
-
-test("refuses terms in other files at the top of the repository, and a NOTICE outside Apache-2.0", () => {
-  for (const name of ["LICENSING.md", "NOTICE", "PATENTS", "EULA", "TERMS.txt", "COPYRIGHT", "LEGAL.md"]) {
-    const { scan, problems } = checkLicence(licensed("MIT", { LICENSE: mit, [name]: "Not for commercial use.\n" }), "x");
-    assert.equal(scan.passed, false, name);
-    assert.equal(problems.length, 1, name);
-  }
-  // A COPYRIGHT file may hold only copyright notices.
-  const copyright = checkLicence(licensed("MIT", { LICENSE: mit, COPYRIGHT: "Copyright 2026 Acme.\n\nThis software is for evaluation; any commercial deployment requires a paid license from Acme.\n" }), "x");
-  assert.deepEqual(copyright.problems, ["COPYRIGHT: a COPYRIGHT file holds copyright notices only, one to a line."]);
-  const notices = checkLicence(licensed("MIT", { LICENSE: mit, COPYRIGHT: "Copyright 2026 Example Lab\nCopyright (c) 2025 Acme, Inc.\n" }), "x");
-  assert.deepEqual([notices.problems, notices.scan.files], [[], { COPYRIGHT: "COPYRIGHT", LICENSE: "MIT" }]);
-  assert.match(checkLicence(licensed("MIT", { COPYRIGHT: "Copyright 2026 Example Lab\n" }), "x").problems[0], /^No licence file/);
-  const notice = checkLicence(licensed("Apache-2.0", { LICENSE: licenceText("Apache-2.0"), NOTICE: "This product may not be sold.\n" }), "x");
-  assert.match(notice.problems[0], /^NOTICE: a NOTICE file holds attribution only/);
-});
-
-test("refuses a package.json licence that isn't the licence found", () => {
-  assert.match(checkLicence(licensed("Apache-2.0", { LICENSE: mit }), "x").problems[0], /must be "MIT"/);
-  assert.match(checkLicence(repository({ "package.json": "{}", LICENSE: mit }), "x").problems[0], /not missing/);
-  assert.match(checkLicence(licensed("MIT", { LICENSE: mit, COPYING: licenceText("GPL-3.0-only") }), "x").problems[0], /must be "\(GPL-3\.0-only OR MIT\)"/);
-});
-
-test("refuses a licence file that is a symbolic link", () => {
-  const dir = licensed("MIT", { "real.txt": mit });
-  symlinkSync(join(dir, "real.txt"), join(dir, "LICENSE"));
-  assert.match(checkLicence(dir, "x").problems[0], /must be a file/);
+  assert.match(readLicence(detected("MIT", template)).problems[0], /fill in the year and owner/);
+  assert.equal(readLicence(null).scan.passed, false);
 });
 
 const clamav = (found) => `ClamAV 1.5.5/28217/Sun Dec 20 06:27:02 2026
@@ -119,14 +45,16 @@ Infected files: ${found ? 1 : 0}
 `;
 
 test("reads ClamAV's output", () => {
-  const clean = readClamav(clamav(false));
+  const clean = readClamav(clamav(false), 4);
   assert.equal(clean.scan.passed, true);
   assert.equal(clean.scan.database, 28217);
   assert.equal(clean.scan.files, 4);
-  const infected = readClamav(clamav(true));
+  const infected = readClamav(clamav(true), 4);
   assert.equal(infected.scan.passed, false);
   assert.deepEqual(infected.problems, ["assets/x.js: Eicar-Test-Signature FOUND"]);
-  assert.throws(() => readClamav("ERROR: Can't open file"), /wasn't understood/);
+  assert.throws(() => readClamav("ERROR: Can't open file", 4), /wasn't understood/);
+  assert.deepEqual(readClamav(clamav(false), 5).problems, ["ClamAV scanned 4 of the build's 5 files."]);
+  assert.equal(readClamav(clamav(false), 5).scan.passed, false);
 });
 
 const lockfile = (packages, extra = {}) => JSON.stringify({ name: "app", lockfileVersion: 3, packages: { "": { name: "app" }, ...packages }, ...extra });
@@ -174,8 +102,70 @@ test("refuses other lockfiles, and packages from anywhere but the registry or wi
   for (const start of ["npm-shrinkwrap.json:", "yarn.lock:", "node_modules/git:", "node_modules/tarball:", "node_modules/swapped:", "node_modules/http:", "node_modules/local:", "node_modules/nohash:", "node_modules/forged:", "node_modules/gone:"]) {
     assert.equal(about(start).length, 1, start);
   }
-  assert.equal(problems.length, 10);
+  assert.equal(about("If these addresses are a mirror's").length, 1);
+  assert.equal(problems.length, 11);
   assert.match((await checkLockfile(repository({ "package-lock.json": lockfile({}, { lockfileVersion: 1 }) }))).problems[0], /lockfileVersion 1/);
+});
+
+test("says what to do when there is no package-lock.json", async () => {
+  const { problems } = await checkLockfile(repository({ "pnpm-lock.yaml": "" }));
+  assert.match(problems.join("\n"), /no package-lock\.json at its top folder[\s\S]*remove pnpm-lock\.yaml/);
+});
+
+const CLIENT = { "node_modules/@cirrobio/gallery-client": { resolved: "vendor/gallery-client", link: true }, "vendor/gallery-client": { name: "@cirrobio/gallery-client", version: "0.3.0" } };
+
+test("accepts a package kept in a folder of the repository, and leaves it out of the scanners' lockfile", async () => {
+  const dir = repository({ "vendor/gallery-client/package.json": "{}", "package-lock.json": lockfile({ ...CLIENT, "node_modules/react": fromRegistry("react", "19.3.1") }) });
+  const { problems, folders, names, lock } = await checkLockfile(dir, registry);
+  assert.deepEqual(problems, []);
+  assert.deepEqual(folders, ["vendor/gallery-client"]);
+  assert.deepEqual([...names], ["react@19.3.1"]);
+  assert.deepEqual(Object.keys(lock.packages), ["", "node_modules/react"]);
+});
+
+test("refuses links outside the repository, folders nothing links to or that aren't there, and tarballs", async () => {
+  const problemsOf = async (packages) => (await checkLockfile(repository({ "package-lock.json": lockfile(packages) }), registry)).problems.join("\n");
+  assert.match(await problemsOf(CLIENT), /vendor\/gallery-client: the repository has no package\.json there/);
+  assert.match(await problemsOf({ "vendor/x": { version: "1.0.0" } }), /vendor\/x: a folder no dependency links to/);
+  assert.match(await problemsOf({ "node_modules/x": { resolved: "../x", link: true }, "../x": { version: "1.0.0" } }), /isn't a plain folder/);
+  assert.match(await problemsOf({ "node_modules/x": { resolved: "vendor/x", link: true }, "vendor/x": { version: "1.0.0", resolved: "https://example.com/x.tgz" } }), /has its own resolved/);
+  assert.match(await problemsOf({ "node_modules/@cirrobio/gallery-client": { version: "0.3.0", resolved: "file:vendor/cirrobio-gallery-client-0.3.0.tgz", integrity: "sha512-x" } }), /Unpack the tarball/);
+});
+
+// npm ci installs whatever such a package's own shrinkwrap names, from any address, and runs a git
+// dependency's scripts even with --ignore-scripts.
+test("refuses a package with its own shrinkwrap", async () => {
+  const dir = repository({ "package-lock.json": lockfile({ "node_modules/p": { ...fromRegistry("p", "1.0.0"), hasShrinkwrap: true } }) });
+  assert.match((await checkLockfile(dir, registry)).problems[0], /its own npm-shrinkwrap\.json/);
+});
+
+// OSV-Scanner and Syft match JSON keys whatever their case, and the later one wins; npm doesn't.
+test("gives the scanners only the fields npm reads", async () => {
+  const dir = repository({ "package-lock.json": lockfile({ "node_modules/lodash": { ...fromRegistry("lodash", "4.17.15"), dev: true, Name: "is-number", Version: "7.0.0" } }) });
+  const { problems, lock } = await checkLockfile(dir, registry);
+  assert.deepEqual(problems, []);
+  assert.deepEqual(lock.packages["node_modules/lodash"], { ...fromRegistry("lodash", "4.17.15"), dev: true });
+});
+
+test("finds packages installed that the lockfile doesn't list, or lists with another version", () => {
+  const manifest = (name, version) => JSON.stringify({ name, version });
+  const dir = repository({
+    "package-lock.json": lockfile({ ...CLIENT, "node_modules/parent": { version: "1.0.0" }, "node_modules/parent/node_modules/lodash": { version: "4.99.0", inBundle: true }, "node_modules/@s/ok": { version: "1.0.0" }, "node_modules/other-platform": { version: "1.0.0", optional: true } }),
+    "vendor/gallery-client/package.json": manifest("@cirrobio/gallery-client", "0.3.0"),
+    "node_modules/.package-lock.json": "{}",
+    "node_modules/@s/ok/package.json": manifest("@s/ok", "1.0.0"),
+    "node_modules/parent/package.json": manifest("parent", "1.0.0"),
+    "node_modules/parent/node_modules/lodash/package.json": manifest("lodash", "4.17.15"),
+    "node_modules/parent/node_modules/hidden/package.json": manifest("hidden", "1.0.0"),
+    "node_modules/@cirrobio/.keep": "",
+  });
+  symlinkSync("../../vendor/gallery-client", join(dir, "node_modules/@cirrobio/gallery-client"));
+  symlinkSync("../vendor", join(dir, "node_modules/elsewhere"));
+  assert.deepEqual(checkInstalled(dir), [
+    "node_modules/elsewhere: a link the lockfile doesn't list.",
+    "node_modules/parent/node_modules/hidden: hidden@1.0.0 is installed, and the lockfile lists nothing there.",
+    "node_modules/parent/node_modules/lodash: lodash@4.17.15 is installed, and the lockfile lists lodash@4.99.0.",
+  ]);
 });
 
 // npm ci installs a lockfile key as a path, following any symbolic link in it, so a key outside
@@ -185,7 +175,7 @@ test("refuses a lockfile key that isn't a path under node_modules", async () => 
   const dir = repository({ "package-lock.json": lockfile({ "lib/node_modules/upload": entry, lib: entry, "node_modules/../x": entry, "node_modules/@scope/ok": fromRegistry("@scope/ok", "1.0.0", "sha512-@scope/ok") }) });
   assert.deepEqual((await checkLockfile(dir, registry)).problems, [
     "lib/node_modules/upload: not a node_modules/<package name> path, with a name by npm's rules, which is the only kind npm ci installs from the registry.",
-    "lib: not a node_modules/<package name> path, with a name by npm's rules, which is the only kind npm ci installs from the registry.",
+    "lib: a folder no dependency links to; remove it from package-lock.json by running npm install.",
     "node_modules/../x: not a node_modules/<package name> path, with a name by npm's rules, which is the only kind npm ci installs from the registry.",
   ]);
 });
@@ -204,9 +194,9 @@ test("refuses a name that isn't npm's, a name other than its path's, and an odd 
   assert.deepEqual((await checkLockfile(dir, registry)).problems, [
     "node_modules/.: not a node_modules/<package name> path, with a name by npm's rules, which is the only kind npm ci installs from the registry.",
     "node_modules/a/node_modules/..: not a node_modules/<package name> path, with a name by npm's rules, which is the only kind npm ci installs from the registry.",
-    "node_modules/alias: named real, not alias as its path says; aliases aren't accepted.",
+    "node_modules/alias: named real, not alias as its path says; aliases aren't accepted. \"npm ls alias\" shows which package brings it in; upgrade or replace that one.",
     "node_modules/lod%61sh: not a node_modules/<package name> path, with a name by npm's rules, which is the only kind npm ci installs from the registry.",
-    "node_modules/lodash: named lod%61sh, not lodash as its path says; aliases aren't accepted.",
+    "node_modules/lodash: named lod%61sh, not lodash as its path says; aliases aren't accepted. \"npm ls lodash\" shows which package brings it in; upgrade or replace that one.",
     "node_modules/v: its version isn't a plain semantic version.",
   ]);
 });
@@ -273,13 +263,21 @@ const osvPackage = (name, dev, groups = [], vulnerabilities = []) => ({
   ...(groups.length ? { groups, vulnerabilities } : {}),
 });
 
+const named = (...names) => new Set(names.map((n) => `${n}@1.0.0`));
+
+test("fails unless OSV-Scanner checked exactly the packages accepted", () => {
+  const report = { results: [{ packages: [osvPackage("is-number", false)] }] };
+  assert.deepEqual(readOsv(report, named("lodash")).problems, ["lodash@1.0.0: OSV-Scanner didn't check it.", "is-number@1.0.0: OSV-Scanner checked it, but the lockfile check didn't accept it."]);
+  assert.equal(readOsv({}, named()).scan.passed, true);
+});
+
 test("fails on a high or critical advisory for any package, dev dependencies too", () => {
   const report = { results: [{ packages: [
     osvPackage("react", false),
     osvPackage("lodash", false, [{ ids: ["GHSA-a"], max_severity: "7.4" }, { ids: ["GHSA-b"], max_severity: "5.3" }]),
     osvPackage("minimist", true, [{ ids: ["GHSA-c"], max_severity: "9.8" }]),
   ] }] };
-  const { scan, problems } = readOsv(report);
+  const { scan, problems } = readOsv(report, named("react", "lodash", "minimist"));
   assert.equal(scan.passed, false);
   assert.deepEqual(scan.on, ["lockfile"]);
   assert.deepEqual(scan.packages, { production: 2, dev: 1 });
@@ -287,7 +285,7 @@ test("fails on a high or critical advisory for any package, dev dependencies too
   assert.deepEqual(scan.advisories.dev, { critical: 1, high: 0, lower: 0, unknown: 0 });
   assert.deepEqual(problems, ["lodash@1.0.0: GHSA-a (high).", "minimist@1.0.0: GHSA-c (critical)."]);
   report.results[0].packages.splice(1, 2);
-  assert.equal(readOsv(report).scan.passed, true);
+  assert.equal(readOsv(report, named("react")).scan.passed, true);
 });
 
 test("rates an advisory with no score by its own rating, counts one with none, and fails on a malicious package", () => {
@@ -295,7 +293,7 @@ test("rates an advisory with no score by its own rating, counts one with none, a
     osvPackage("a", true, [{ ids: ["MAL-2026-1"], max_severity: "" }]),
     osvPackage("b", false, [{ ids: ["GHSA-d"], aliases: ["CVE-1"], max_severity: "" }], [{ id: "CVE-1", database_specific: { severity: "HIGH" } }]),
     osvPackage("c", false, [{ ids: ["OSV-e"], max_severity: "" }], [{ id: "OSV-e" }]),
-  ] }] });
+  ] }] }, named("a", "b", "c"));
   assert.deepEqual(scan.advisories.production, { critical: 0, high: 1, lower: 0, unknown: 1 });
   assert.deepEqual(scan.advisories.dev, { critical: 1, high: 0, lower: 0, unknown: 0 });
   assert.deepEqual(problems, ["a@1.0.0: MAL-2026-1 (critical).", "b@1.0.0: GHSA-d (high)."]);

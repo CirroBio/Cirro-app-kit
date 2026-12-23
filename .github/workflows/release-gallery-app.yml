@@ -1,13 +1,13 @@
 name: release gallery app
 
 # Releases a Cirro gallery app from its own repository: called by the app's workflow when a tag
-# v<semver> is pushed. See docs/publishing-gallery-apps.md, and templates/gallery-app/ for the
+# v<major>.<minor>.<patch> is pushed. See docs/publishing-gallery-apps.md, and templates/gallery-app/ for the
 # caller.
 #
 #   build    npm ci without install scripts, then the build in a container with no network and a
 #            read-only copy of the repository, so the build can only be made from the repository
-#            and the packages its lockfile names; then early runs of scan.py and the cirro-app.json
-#            checks. The build runs the app's own code, so the job gets a read-only token and its
+#            and the packages its lockfile names; then an early run of the cirro-app.json checks.
+#            The build runs the app's own code, so the job gets a read-only token and its
 #            checks only save time.
 #   publish  runs only App Kit code: checks again, runs the scans (malware, dependencies, secrets,
 #            code, licence) and writes a bill of materials, adds the build to the gh-pages branch
@@ -35,7 +35,7 @@ on:
   workflow_call:
     inputs:
       build-command:
-        description: The command that builds the app, run after npm ci in a Node 22 container with no network.
+        description: The command that builds the app, "npm run <script>", run after npm ci in a Node 22 container with no network.
         type: string
         default: npm run build
       build-folder:
@@ -72,8 +72,15 @@ jobs:
     steps:
       - name: Check the tag and inputs
         run: |
-          if [[ "$GITHUB_REF_TYPE" != tag || ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "A release comes from a tag v<semver>, such as v1.2.0; this run is for $GITHUB_REF."
+          if [[ "$GITHUB_REF_TYPE" != tag || ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "A release comes from a tag v<major>.<minor>.<patch>, such as v1.2.0, with no prerelease suffix; this run is for $GITHUB_REF."
+            exit 1
+          fi
+          # A script of package.json, so what builds the app is in the repository at the tag. Any
+          # other command could carry the app itself, which no scan of the source would see.
+          command='^npm run [A-Za-z0-9_][A-Za-z0-9:._-]*$'
+          if [[ ! "$BUILD_COMMAND" =~ $command ]]; then
+            echo "build-command must be \"npm run <script>\", such as \"npm run build\"."
             exit 1
           fi
           folder='^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$'
@@ -143,6 +150,15 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ \
             --replace-registry-host=never --userconfig="$RUNNER_TEMP/empty.npmrc"
 
+      # A package's tarball can bundle other packages, whose versions only its files show, so the
+      # packages installed are compared with the lockfile the scans read.
+      - name: Check the installed packages
+        run: |
+          token=$(openssl rand -hex 16)
+          echo "::stop-commands::$token"
+          trap 'echo "::$token::"' EXIT
+          node kit/tools/scan_release.mjs installed --source build-src
+
       # With no network, the build is made only from the repository and the installed packages,
       # which are what the publish job scans. The copy is mounted read-only: the container copies
       # it into its own file system, builds there, and copies only the build folder out to
@@ -172,12 +188,16 @@ jobs:
           digest=$(cd build-out && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | cut -d' ' -f1)
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
-      # Early runs of the checks the publish job makes, so a failing release stops here.
-      - name: Scan
+      # Leads for the app's authors to read, which never stop a release: its patterns also match
+      # harmless code. Its output quotes the app's files, so workflow commands are off.
+      - name: Look for common Cirro app mistakes (advice only)
         run: |
-          python3 kit/tools/scan.py app
-          python3 kit/tools/scan.py build-out
+          token=$(openssl rand -hex 16)
+          echo "::stop-commands::$token"
+          trap 'echo "::$token::"' EXIT
+          python3 kit/tools/scan.py app || true
 
+      # An early run of the check the publish job makes, so a failing release stops here.
       - name: Check cirro-app.json
         run: node kit/tools/check_gallery_app.mjs build-out
 
@@ -198,6 +218,7 @@ jobs:
       contents: write # push the gh-pages branch
       id-token: write # sign the attestation
       attestations: write # store it
+      actions: read # check which runners the run's jobs used
     # One publish at a time, so two releases can't race to update versions.json. GitHub keeps one
     # waiting job per group: a third release pushed while one is publishing and one is waiting
     # cancels the waiting one, whose run must then be re-run.
@@ -219,6 +240,21 @@ jobs:
           status=$(gh api "repos/$KIT_REPOSITORY/compare/$KIT_SHA...main" --jq .status)
           if [[ "$status" != ahead && "$status" != identical ]]; then
             echo "release.yml calls $KIT_REPOSITORY at $KIT_SHA, which isn't on its main branch. Pin a commit on main."
+            exit 1
+          fi
+
+      # A repository can register a runner of its own under the label ubuntu-latest, and a build
+      # made there could be anything. The signature says where this job ran, not the build job, so
+      # every job of the run, in every attempt, must have used a runner of GitHub's.
+      - name: Check every job ran on GitHub's runners
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ran='.jobs[] | select(.conclusion == "success" or .status == "in_progress")'
+          jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" \
+            --jq "$ran | if .runner_group_id == 0 and .runner_group_name == \"GitHub Actions\" then \"hosted\" else \"other\" end")
+          if [[ $(grep -c '^hosted$' <<< "$jobs") -lt 2 ]] || grep -q '^other$' <<< "$jobs"; then
+            echo "A job of this run didn't use a GitHub-hosted runner, so the build can't be trusted. Remove the repository's own runners from this workflow."
             exit 1
           fi
 
@@ -260,15 +296,20 @@ jobs:
           path: repo
           persist-credentials: false
 
-      # The checks that decide the release, made here because the build job's could be changed by
-      # the code they check: the source and the build, and the build's cirro-app.json.
-      - name: Scan
-        run: |
-          python3 kit/tools/scan.py repo
-          python3 kit/tools/scan.py build
-
+      # Made again here, where none of the app's code has run.
       - name: Check cirro-app.json
         run: node kit/tools/check_gallery_app.mjs build
+
+      # GitHub's licence detection for the repository at the tag, which the scans read. A repository
+      # with no licence file gives a 404, recorded as null; any other failure stops the release.
+      - name: Read the licence GitHub detects
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh api "repos/$GITHUB_REPOSITORY/license?ref=$GITHUB_SHA" > license.json 2> license.err; then
+            grep -q 'HTTP 404' license.err || { cat license.err; exit 1; }
+            echo null > license.json
+          fi
 
       # The scans the catalog's listing rule requires, with their results and an SPDX bill of
       # materials written to scans/. Each tool runs in a container image pinned by digest (CodeQL
@@ -277,14 +318,12 @@ jobs:
       # release here, before anything is signed.
       # The tools' output names the app's files, so workflow commands are off while they run.
       - name: Scan for malware, vulnerable dependencies, secrets, unsafe code and a licence
-        env:
-          KIT_SHA: ${{ job.workflow_sha }}
         run: |
           token=$(openssl rand -hex 16)
           echo "::stop-commands::$token"
           trap 'echo "::$token::"' EXIT
           node kit/tools/scan_release.mjs --source repo --build build --out scans \
-            --name "$GITHUB_REPOSITORY" --version "$TAG" --kit-commit "$KIT_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+            --name "$GITHUB_REPOSITORY" --version "$TAG" --license license.json | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Check out gh-pages
         working-directory: repo
@@ -364,7 +403,7 @@ jobs:
       cancel-in-progress: false
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.retry.outputs.page_url }}
     env:
       SITE_FOLDER: ${{ inputs.site-folder }}
       SITE_DIR: site${{ inputs.site-folder && '/' || '' }}${{ inputs.site-folder }}
@@ -430,9 +469,26 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
+      # Named for the attempt: deploy-pages refuses a run with two artifacts of one name, which a
+      # re-run of this job would otherwise make.
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
+          name: github-pages-${{ github.run_attempt }}
           path: site
+          include-hidden-files: true
 
+      # An artifact can take a few seconds to be listed, and deploy-pages looks for it once
+      # (actions/deploy-pages#451), so it waits first and gets a second try.
+      - run: sleep 20
       - id: deployment
-        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
+        uses: actions/deploy-pages@cd2ce8fcbc39b97be8ca5fce6e763baed58fa128 # v5.0.0
+        continue-on-error: true
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
+      - if: steps.deployment.outcome == 'failure'
+        run: sleep 60
+      - id: retry
+        if: steps.deployment.outcome == 'failure'
+        uses: actions/deploy-pages@cd2ce8fcbc39b97be8ca5fce6e763baed58fa128 # v5.0.0
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}

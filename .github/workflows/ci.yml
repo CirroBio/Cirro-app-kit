@@ -41,6 +41,25 @@ jobs:
       - name: Test the release tools
         run: node --test tools/publish_release.test.mjs tools/check_gallery_app.test.mjs tools/scan_release.test.mjs tools/release_workflow.test.mjs
 
+  # The real scanners, on a small app, so a pin that stops working is found here and not by an
+  # app's release.
+  release-scans:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Scan the fixture app
+        run: |
+          cd tools/fixtures/gallery-app
+          node ../../scan_release.mjs --source source --build build --out "$RUNNER_TEMP/scans" \
+            --name CirroBio/fixture --version v1.0.0 --license license.json
+          node -e '
+            const scans = require(process.argv[1] + "/scans.json");
+            if (scans.malware.files !== 2 || scans.dependencies.packages.production !== 1) throw new Error(JSON.stringify(scans));
+          ' "$RUNNER_TEMP/scans"
+
   docs:
     runs-on: ubuntu-latest
     steps:

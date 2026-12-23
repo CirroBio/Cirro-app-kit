@@ -30,7 +30,7 @@ New to Cirro? Read [Cirro in five minutes](docs/concepts.md), then follow [getti
 | [`tools/publish_release.mjs`](tools/publish_release.mjs) | Publishes a gallery app's build as a release on GitHub Pages, for the Cirro App Gallery |
 | [`tools/check_gallery_app.mjs`](tools/check_gallery_app.mjs) | Checks a gallery app's `cirro-app.json` before release: what the gallery reads, and the name, description and icon the app catalog lists |
 | [`tools/scan_release.mjs`](tools/scan_release.mjs) | Scans a gallery app's release before it is signed (malware, dependencies, secrets, code, licence) and writes its bill of materials |
-| [`release-gallery-app.yml`](.github/workflows/release-gallery-app.yml) | Reusable workflow that builds, checks, signs and publishes a gallery app when a `v<semver>` tag is pushed |
+| [`release-gallery-app.yml`](.github/workflows/release-gallery-app.yml) | Reusable workflow that builds, checks, signs and publishes a gallery app when a version tag is pushed |
 | [`templates/gallery-app`](templates/gallery-app) | Starting files for a gallery app's public repository: the release workflow's caller, README, CLAUDE.md, security settings |
 | [`tools/api_surface.py`](tools/api_surface.py) | Regenerates the API reference for any installed version of the packages |
 | [`reference/`](reference) | Generated API method list and common response models |

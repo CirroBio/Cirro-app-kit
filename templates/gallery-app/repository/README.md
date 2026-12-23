@@ -32,7 +32,7 @@ npm ci
 npm run build
 ```
 
-Releases are made by pushing a tag `v<semver>`, such as `v1.2.0`. Each is published to this repository's GitHub Pages site and signed; see the Cirro App Kit's [guide to publishing gallery apps](https://cirrobio.github.io/Cirro-app-kit/docs/publishing-gallery-apps/).
+Releases are made by pushing a tag `v<major>.<minor>.<patch>`, such as `v1.2.0`. Each is published to this repository's GitHub Pages site and signed; see the Cirro App Kit's [guide to publishing gallery apps](https://cirrobio.github.io/Cirro-app-kit/docs/publishing-gallery-apps/).
 
 ## Licence
 

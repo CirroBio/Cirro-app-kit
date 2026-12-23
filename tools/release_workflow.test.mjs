@@ -58,6 +58,9 @@ test("the build job installs without scripts and builds with no network, from a 
   // After the build, only build-out/ is read.
   const after = build.slice(build.indexOf("- name: Refuse symbolic links and special files in the build"));
   assert.doesNotMatch(after.replace(/kit\/tools\/scan\.py app\b/, ""), /build-src|\bapp\//);
+  // The installed packages are compared with the lockfile before the build runs any of their code.
+  const installed = build.indexOf("scan_release.mjs installed --source build-src");
+  assert.ok(installed > build.indexOf("npm ci ") && installed < build.indexOf("docker run "));
   assert.match(after, /path: build-out\n/);
 });
 
@@ -113,4 +116,50 @@ test("publish refuses links on gh-pages before writing to it", () => {
   const check = publish.indexOf("odd=$(find site -path site/.git -prune -o ! -type f ! -type d -print)");
   assert.notEqual(check, -1);
   assert.ok(check > publish.indexOf("git worktree add ../site") && check < publish.indexOf("publish_release.mjs publish"));
+});
+
+// Any other command could carry the app itself, and no scan reads the command.
+test("the build command and the tag take only the forms the scans and the gallery expect", () => {
+  const build = jobLines("build").join("\n");
+  const command = new RegExp(build.match(/command='(.*)'\n/)[1]);
+  for (const ok of ["npm run build", "npm run build:gallery"]) assert.match(ok, command);
+  for (const bad of ["npm run build; curl x", "npm run build && x", "echo x", "npm run build\nx", "npm run $(x)", "npm run -s x"]) assert.doesNotMatch(bad, command);
+  assert.match(build, /if \[\[ ! "\$BUILD_COMMAND" =~ \$command \]\]; then\n[^\n]*\n\s*exit 1/);
+  const tag = new RegExp(build.match(/"\$TAG" =~ (\S+) \]\]/)[1]);
+  assert.match("v1.10.0", tag);
+  for (const bad of ["v1.2", "v1.0.0-rc.1", "1.0.0", "v01.0.0"]) assert.doesNotMatch(bad, tag);
+  assert.match(build, /if \[\[ "\$GITHUB_REF_TYPE" != tag \|\| ! "\$TAG" =~/);
+});
+
+// The steps that decide whether a release is signed and what is deployed, and their order.
+test("publish checks its runners, commit and scans, then signs the release's cirro-app.json, then pushes", () => {
+  const lines = jobLines("publish").filter((line) => !/^\s*#/.test(line)).join("\n");
+  assert.match(lines, /^ {4}needs: build$/m);
+  const steps = [
+    'if [[ "$status" != ahead && "$status" != identical ]]; then',
+    `if [[ $(grep -c '^hosted$' <<< "$jobs") -lt 2 ]] || grep -q '^other$' <<< "$jobs"; then`,
+    "node kit/tools/check_gallery_app.mjs build",
+    "node kit/tools/scan_release.mjs --source repo --build build --out scans",
+    "publish_release.mjs publish",
+    'publish_release.mjs verify --site "../$CHECKED_DIR"',
+    "subject-path: ${{ env.CHECKED_DIR }}/releases/${{ env.TAG }}/cirro-app.json",
+    "git push origin HEAD:refs/heads/gh-pages",
+  ].map((step) => [step, lines.indexOf(step)]);
+  for (const [i, [step, at]] of steps.entries()) assert.ok(at > (steps[i - 1]?.[1] ?? 0), step);
+  assert.equal(permissions("publish").actions, "read");
+});
+
+test("deploy checks every release against the live site and its signature before uploading", () => {
+  const lines = jobLines("deploy").filter((line) => !/^\s*#/.test(line)).join("\n").replace(/\\\n\s*/g, "");
+  assert.match(lines, /^ {4}needs: publish$/m);
+  const upload = lines.indexOf("uses: actions/upload-pages-artifact");
+  for (const step of [
+    'verify --site "$SITE_DIR" --earlier live',
+    '--repo "$GITHUB_REPOSITORY" --signer-workflow "$SIGNER" --source-ref "refs/tags/$tag" --deny-self-hosted-runners',
+    'if [[ "$status" == ahead || "$status" == identical ]]; then on_main=$digest; fi',
+    'if [[ -z "$on_main" ]]; then',
+    "links=$(find site -path site/.git -prune -o -type l -print)",
+  ]) assert.ok(lines.indexOf(step) !== -1 && lines.indexOf(step) < upload, step);
+  // A re-run of the job in the same run needs an artifact name of its own.
+  assert.equal(lines.match(/name: github-pages-\$\{\{ github\.run_attempt \}\}/g).length, 3);
 });
